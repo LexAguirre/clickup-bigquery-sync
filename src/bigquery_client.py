@@ -1,6 +1,7 @@
+import os
+import time
 import pandas as pd
 from typing import Optional, List, Dict, Any
-import google.auth
 from google.cloud import bigquery
 from google.api_core.exceptions import NotFound
 
@@ -8,7 +9,7 @@ from src.config import GCP_PROJECT_ID, BIGQUERY_DATASET_ID
 from src.utils import sanitize_table_name, prepare_record_for_bigquery
 
 class BigQuerySchemaManager:
-    """Handles dataset verification, table creation, and schema definition for BigQuery."""
+    """Handles dataset verification, table creation, unified view creation, and schema definition for BigQuery."""
 
     def __init__(self, client: bigquery.Client, dataset_id: str = BIGQUERY_DATASET_ID):
         self.client = client
@@ -29,18 +30,19 @@ class BigQuerySchemaManager:
     def get_table_schema(self) -> List[bigquery.SchemaField]:
         """Returns the default BigQuery schema for ClickUp activities."""
         return [
-            bigquery.SchemaField("ID", "STRING", mode="REQUIRED"),
-            bigquery.SchemaField("Tipo", "STRING", mode="NULLABLE"),
-            bigquery.SchemaField("Padre_ID", "STRING", mode="NULLABLE"),
-            bigquery.SchemaField("Nombre", "STRING", mode="NULLABLE"),
-            bigquery.SchemaField("Estado", "STRING", mode="NULLABLE"),
-            bigquery.SchemaField("Responsables", "STRING", mode="NULLABLE"),
-            bigquery.SchemaField("Fecha_Inicio", "STRING", mode="NULLABLE"),
-            bigquery.SchemaField("Fecha_Vencimiento", "STRING", mode="NULLABLE"),
-            bigquery.SchemaField("Prioridad", "STRING", mode="NULLABLE"),
-            bigquery.SchemaField("Descripcion", "STRING", mode="NULLABLE"),
-            bigquery.SchemaField("Comentarios", "STRING", mode="NULLABLE"),
-            bigquery.SchemaField("updated_at", "TIMESTAMP", mode="NULLABLE"),
+            bigquery.SchemaField("id", "STRING", mode="REQUIRED"),
+            bigquery.SchemaField("task_type", "STRING", mode="NULLABLE"),
+            bigquery.SchemaField("parent_id", "STRING", mode="NULLABLE"),
+            bigquery.SchemaField("depends_on", "STRING", mode="NULLABLE"),
+            bigquery.SchemaField("blocking", "STRING", mode="NULLABLE"),
+            bigquery.SchemaField("name", "STRING", mode="NULLABLE"),
+            bigquery.SchemaField("status", "STRING", mode="NULLABLE"),
+            bigquery.SchemaField("assignees", "STRING", mode="NULLABLE"),
+            bigquery.SchemaField("start_date", "STRING", mode="NULLABLE"),
+            bigquery.SchemaField("due_date", "STRING", mode="NULLABLE"),
+            bigquery.SchemaField("priority", "STRING", mode="NULLABLE"),
+            bigquery.SchemaField("description", "STRING", mode="NULLABLE"),
+            bigquery.SchemaField("comments", "STRING", mode="NULLABLE"),
         ]
 
     def ensure_table_exists(self, table_id: str) -> bigquery.Table:
@@ -57,6 +59,8 @@ class BigQuerySchemaManager:
             print(f"✨ Created missing Table '{self.dataset_id}.{table_id}'.")
             return created_table
 
+# View creation disabled per requirements
+
 
 class BigQuerySyncManager:
     """
@@ -68,6 +72,7 @@ class BigQuerySyncManager:
         self.dataset_id = dataset_id
 
         try:
+            import google.auth
             credentials, default_project = google.auth.default()
             self.project_id = project_id or default_project
             if not self.project_id:
@@ -82,9 +87,9 @@ class BigQuerySyncManager:
 
         self.schema_manager = BigQuerySchemaManager(self.client, self.dataset_id)
 
-    def sync_dataframe(self, table_name: str, df: pd.DataFrame) -> None:
+    def sync_dataframe(self, table_name: str, df: pd.DataFrame, list_id: Optional[str] = None) -> None:
         """
-        Upserts (inserts new or updates existing based on 'ID') a Pandas DataFrame directly into BigQuery.
+        Upserts (inserts new or updates existing based on 'id') a Pandas DataFrame directly into BigQuery.
         """
         if df.empty:
             print("⚠️ The DataFrame is empty. Nothing to sync to BigQuery.")
@@ -96,13 +101,40 @@ class BigQuerySyncManager:
         self.schema_manager.ensure_dataset_exists()
         self.schema_manager.ensure_table_exists(clean_table_id)
 
-        # 2. Prepare DataFrame copy and process list/dict columns to strings
+        # 2. Prepare DataFrame copy and standardize column names
         df_sync = df.copy()
-        if "Comentarios" in df_sync.columns:
-            df_sync["Comentarios"] = df_sync["Comentarios"].apply(
+
+        # Rename legacy Spanish columns if present
+        rename_map = {
+            "ID": "id",
+            "Tipo": "task_type",
+            "Padre_ID": "parent_id",
+            "Nombre": "name",
+            "Estado": "status",
+            "Responsables": "assignees",
+            "Fecha_Inicio": "start_date",
+            "Fecha_Vencimiento": "due_date",
+            "Prioridad": "priority",
+            "Descripcion": "description",
+            "Comentarios": "comments",
+            "Lista_ID": "list_id",
+            "Nombre_Tabla": "table_name"
+        }
+        df_sync.rename(columns=rename_map, inplace=True)
+
+        if "comments" in df_sync.columns:
+            df_sync["comments"] = df_sync["comments"].apply(
                 lambda c: str(c) if isinstance(c, (list, dict)) else c
             )
-        df_sync["updated_at"] = pd.Timestamp.utcnow()
+
+        if "depends_on" not in df_sync.columns:
+            df_sync["depends_on"] = None
+        if "blocking" not in df_sync.columns:
+            df_sync["blocking"] = None
+
+        # Keep only fields declared in the target schema
+        schema_fields = [f.name for f in self.schema_manager.get_table_schema()]
+        df_sync = df_sync[[col for col in schema_fields if col in df_sync.columns]]
 
         # 3. Load DataFrame into a temporary staging table
         temp_table_id = f"staging_{clean_table_id}_{int(pd.Timestamp.utcnow().timestamp())}"
@@ -118,41 +150,42 @@ class BigQuerySyncManager:
         )
         load_job.result()  # Wait for staging load to complete
 
-        # 4. Perform MERGE (UPSERT) query matching on ID
+        # 4. Perform MERGE (UPSERT) query matching on id
         target_table_full = f"`{self.client.project}.{self.dataset_id}.{clean_table_id}`"
         staging_table_full = f"`{self.client.project}.{self.dataset_id}.{temp_table_id}`"
 
         merge_query = f"""
         MERGE {target_table_full} T
         USING {staging_table_full} S
-        ON T.ID = S.ID
+        ON T.id = S.id
         WHEN MATCHED THEN
           UPDATE SET
-            T.Tipo = S.Tipo,
-            T.Padre_ID = S.Padre_ID,
-            T.Nombre = S.Nombre,
-            T.Estado = S.Estado,
-            T.Responsables = S.Responsables,
-            T.Fecha_Inicio = S.Fecha_Inicio,
-            T.Fecha_Vencimiento = S.Fecha_Vencimiento,
-            T.Prioridad = S.Prioridad,
-            T.Descripcion = S.Descripcion,
-            T.Comentarios = S.Comentarios,
-            T.updated_at = S.updated_at
+            T.task_type = S.task_type,
+            T.parent_id = S.parent_id,
+            T.depends_on = S.depends_on,
+            T.blocking = S.blocking,
+            T.name = S.name,
+            T.status = S.status,
+            T.assignees = S.assignees,
+            T.start_date = S.start_date,
+            T.due_date = S.due_date,
+            T.priority = S.priority,
+            T.description = S.description,
+            T.comments = S.comments
         WHEN NOT MATCHED THEN
-          INSERT (ID, Tipo, Padre_ID, Nombre, Estado, Responsables, Fecha_Inicio, Fecha_Vencimiento, Prioridad, Descripcion, Comentarios, updated_at)
-          VALUES (S.ID, S.Tipo, S.Padre_ID, S.Nombre, S.Estado, S.Responsables, S.Fecha_Inicio, S.Fecha_Vencimiento, S.Prioridad, S.Descripcion, S.Comentarios, S.updated_at)
+          INSERT (id, task_type, parent_id, depends_on, blocking, name, status, assignees, start_date, due_date, priority, description, comments)
+          VALUES (S.id, S.task_type, S.parent_id, S.depends_on, S.blocking, S.name, S.status, S.assignees, S.start_date, S.due_date, S.priority, S.description, S.comments)
         """
 
         query_job = self.client.query(merge_query)
-        query_job.result()  # Wait for query execution
+        query_job.result()
 
         print(f"🚀 Successfully merged {len(df_sync)} rows from Pandas DataFrame into BigQuery table '{clean_table_id}'.")
 
-        # 5. Clean up staging table
+        # 5. Clean up staging table immediately after MERGE
         self.client.delete_table(staging_table_ref, not_found_ok=True)
 
-    def sync_activities(self, table_name: str, activities: List[Dict[str, Any]]) -> None:
+    def sync_activities(self, table_name: str, activities: List[Dict[str, Any]], list_id: Optional[str] = None) -> None:
         """
         Upserts activity dictionaries into BigQuery by converting them into a DataFrame first.
         """
@@ -162,4 +195,4 @@ class BigQuerySyncManager:
 
         processed_data = [prepare_record_for_bigquery(act) for act in activities]
         df = pd.DataFrame(processed_data)
-        self.sync_dataframe(table_name, df)
+        self.sync_dataframe(table_name, df, list_id=list_id)

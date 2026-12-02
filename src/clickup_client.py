@@ -1,9 +1,16 @@
 import time
+from typing import Any, Dict, List, Optional
+
 import requests
-from typing import Optional, List, Dict, Any
 
 from src.config import CLICKUP_BASE_URL, CLICKUP_TOKEN, get_clickup_headers
-from src.utils import format_timestamp, parse_task_comments, construct_table_name
+from src.utils import (
+    construct_table_name,
+    format_timestamp,
+    parse_task_comments,
+    parse_task_dependencies,
+)
+
 
 class ClickUpAPI:
     """Handles interactions with the ClickUp API, including workspace browsing and list management."""
@@ -28,17 +35,17 @@ class ClickUpAPI:
                 if response.status_code == 429:
                     retry_after = response.headers.get("Retry-After")
                     sleep_time = float(retry_after) if retry_after else delay
-                    print(f"⚠️ Rate limit (429) alcanzado. Esperando {sleep_time:.1f}s antes de reintentar (Intento {attempt}/{max_retries})...")
+                    print(f"⚠️ Rate limit (429) reached. Waiting {sleep_time:.1f}s before retrying (Attempt {attempt}/{max_retries})...")
                     time.sleep(sleep_time)
                     delay *= backoff_factor
                     continue
                 return response
             except requests.RequestException as e:
-                print(f"❌ Error de conexión ({e}). Esperando {delay:.1f}s antes de reintentar...")
+                print(f"❌ Connection error ({e}). Waiting {delay:.1f}s before retrying...")
                 time.sleep(delay)
                 delay *= backoff_factor
 
-        print(f"❌ Excedido el número máximo de reintentos ({max_retries}) para la URL: {url}")
+        print(f"❌ Exceeded maximum retries ({max_retries}) for URL: {url}")
         return None
 
     def get_list_details(self, list_id: str) -> Optional[Dict[str, Any]]:
@@ -81,6 +88,20 @@ class ClickUpAPI:
         """Creates a new task in ClickUp inside the specified list ID."""
         url = f"{CLICKUP_BASE_URL}/list/{list_id}/task"
         return self._request_with_retry("POST", url, json=payload)
+
+    def update_task_time_estimate(self, task_id: str, time_estimate_ms: int) -> bool:
+        """
+        Updates the time estimate (Duración estimada) for a task in ClickUp.
+        Payload expects {"time_estimate": milliseconds} via PUT /task/{task_id}.
+        """
+        url = f"{CLICKUP_BASE_URL}/task/{task_id}"
+        payload = {"time_estimate": int(time_estimate_ms)}
+        response = self._request_with_retry("PUT", url, json=payload)
+        if response and response.status_code in [200, 201]:
+            return True
+        if response is not None:
+            print(f"❌ ClickUp API Error ({response.status_code}): {response.text}")
+        return False
 
     def create_dependency(self, blocked_task_id: str, blocking_task_id: str) -> bool:
         """Links two tasks in ClickUp where blocked_task_id becomes 'Blocked by' blocking_task_id."""
@@ -134,7 +155,8 @@ class ClickUpAPI:
 
     def get_tasks_in_list(self, list_id: str, include_subtasks: bool = True, include_closed: bool = True, request_delay: float = 0.2) -> List[Dict[str, Any]]:
         """
-        Obtiene todas las tareas (actividades) de una lista manejando la paginación de ClickUp y agregando una leve pausa preventiva entre páginas.
+        Retrieves all tasks (activities) from a list while handling pagination and inserting a brief preventive delay.
+        Ensures subtasks query parameter is explicitly passed as 'true'.
         """
         url = f"{CLICKUP_BASE_URL}/list/{list_id}/task"
         all_tasks = []
@@ -143,8 +165,8 @@ class ClickUpAPI:
         while True:
             params = {
                 "page": page,
-                "subtasks": str(include_subtasks).lower(),
-                "include_closed": str(include_closed).lower(),
+                "subtasks": "true" if include_subtasks else "false",
+                "include_closed": "true" if include_closed else "false",
             }
             response = self._request_with_retry("GET", url, params=params)
             if not response or response.status_code != 200:
@@ -161,7 +183,6 @@ class ClickUpAPI:
                 break
             page += 1
             
-            # Pausa preventiva para no saturar el límite de peticiones por minuto
             if request_delay > 0:
                 time.sleep(request_delay)
 
@@ -169,7 +190,7 @@ class ClickUpAPI:
 
     def get_task_comments(self, task_id: str) -> List[Dict[str, Any]]:
         """
-        Obtiene los comentarios asociados a una tarea específica.
+        Retrieves comments associated with a specific task.
         """
         url = f"{CLICKUP_BASE_URL}/task/{task_id}/comment"
         response = self._request_with_retry("GET", url)
@@ -179,16 +200,16 @@ class ClickUpAPI:
 
     def explore_and_diagnose_access(self) -> None:
         """
-        Explora de forma jerárquica todo el árbol de accesos de tu Token actual.
+        Hierarchically explores the full access tree of your current Token.
         """
-        print("🔍 Iniciando diagnóstico de alcance del Token de ClickUp...")
+        print("🔍 Starting token scope diagnostic in ClickUp...")
         teams = self.get_teams()
 
         if not teams:
-            print("❌ El token no tiene acceso a ningún Workspace (Team) o es inválido.")
+            print("❌ Token does not have access to any Workspace (Team) or is invalid.")
             return
 
-        print(f"✅ Token Válido. Tienes acceso a {len(teams)} Workspace(s):")
+        print(f"✅ Token Valid. Access granted to {len(teams)} Workspace(s):")
         for team in teams:
             team_id = team.get("id")
             team_name = team.get("name")
@@ -196,7 +217,7 @@ class ClickUpAPI:
 
             spaces = self.get_spaces(team_id)
             if not spaces:
-                print("   └── 📁 No se encontraron Spaces accesibles en este Workspace.")
+                print("   └── 📁 No accessible Spaces found in this Workspace.")
                 continue
 
             for space in spaces:
@@ -206,58 +227,67 @@ class ClickUpAPI:
 
                 folderless_lists = self.get_folderless_lists(space_id)
                 for fl in folderless_lists:
-                    print(f"       ├── 📋 [Lista Directa] '{fl.get('name')}' (ID: {fl.get('id')})")
+                    print(f"       ├── 📋 [Direct List] '{fl.get('name')}' (ID: {fl.get('id')})")
 
                 folders = self.get_folders(space_id)
                 for folder in folders:
                     folder_id = folder.get("id")
                     folder_name = folder.get("name")
-                    print(f"       └── 📁 Folder: '{folder_name}' (ID: {folder_id})")
+                    print(f"       └── 📁 Folder: '{folder_name}' (ID: {folder_name})")
 
                     lists = self.get_lists_in_folder(folder_id)
                     for l in lists:
-                        print(f"           └── 📋 [Lista] '{l.get('name')}' (ID: {l.get('id')})")
+                        print(f"           └── 📋 [List] '{l.get('name')}' (ID: {l.get('id')})")
 
     def parse_and_show_activities(self, list_id: str, max_comments: int = 3, comment_delay: float = 0.1) -> List[Dict[str, Any]]:
         """
-        Extrae las actividades una a una, incluyendo la Fecha de Inicio y los comentarios,
-        imprimiendo un reporte formateado y detallado.
+        Extracts tasks one by one, including Start Date, dependencies, and comments, printing a formatted report.
         """
         raw_tasks = self.get_tasks_in_list(list_id)
         if not raw_tasks:
-            print(f"⚠️ No se encontraron actividades en la lista ID: {list_id}")
+            print(f"⚠️ No activities found in List ID: {list_id}")
             return []
 
         structured_activities = []
 
         print(f"\n======================================================================")
-        print(f"📋 DESGLOSE DETALLADO DE ACTIVIDADES - LISTA ID: {list_id}")
+        print(f"📋 DETAILED ACTIVITY BREAKDOWN - LIST ID: {list_id}")
         print(f"======================================================================\n")
 
         for idx, task in enumerate(raw_tasks, start=1):
             task_id = task.get("id")
-            name = task.get("name", "Sin Título")
+            name = task.get("name", "Untitled")
             status = task.get("status", {}).get("status", "N/A").upper()
 
             assignees = [user.get("username") or user.get("email") for user in task.get("assignees", [])]
-            assignees_str = ", ".join(assignees) if assignees else "Sin asignar"
+            assignees_str = ", ".join(assignees) if assignees else "Unassigned"
 
             start_date_raw = task.get("start_date")
-            start_date_str = format_timestamp(start_date_raw) if start_date_raw else "Sin fecha de inicio"
+            start_date_str = format_timestamp(start_date_raw) if start_date_raw else "No start date"
 
             due_date_raw = task.get("due_date")
-            due_date_str = format_timestamp(due_date_raw) if due_date_raw else "Sin fecha límite"
+            due_date_str = format_timestamp(due_date_raw) if due_date_raw else "No due date"
 
             priority_data = task.get("priority")
-            priority = priority_data.get("priority", "Media").capitalize() if priority_data else "Sin prioridad"
+            priority = priority_data.get("priority", "Medium").capitalize() if priority_data else "No priority"
 
             desc = (task.get("description") or "").strip()
-            desc_preview = (desc[:120] + "...") if len(desc) > 120 else (desc or "Sin descripción")
+            desc_preview = (desc[:120] + "...") if len(desc) > 120 else (desc or "No description")
 
-            parent_id = task.get("parent")
-            type_str = f"↳ Subtarea de [{parent_id}]" if parent_id else "📌 Tarea Principal"
+            # Extract parent_id (Hierarchy: Subtasks vs Parent Tasks)
+            parent_raw = task.get("parent")
+            parent_id = None
+            if isinstance(parent_raw, dict):
+                parent_id = parent_raw.get("id")
+            elif parent_raw and str(parent_raw).strip().lower() not in ["none", "null"]:
+                parent_id = str(parent_raw).strip()
 
-            # Consulta de comentarios con leve pausa preventiva
+            # Extract dependencies (Blocked by / Blocking)
+            dependencies_raw = task.get("dependencies", [])
+            dep_info = parse_task_dependencies(dependencies_raw)
+
+            type_str = f"↳ Subtask of [{parent_id}]" if parent_id else "📌 Parent Task"
+
             comments_data = self.get_task_comments(task_id)
             comments_list = parse_task_comments(comments_data, max_comments=max_comments)
 
@@ -265,35 +295,39 @@ class ClickUpAPI:
                 time.sleep(comment_delay)
 
             print(f"🔹 [{idx}] {type_str} | ID: {task_id}")
-            print(f"   📂 Actividad:   {name}")
-            print(f"   🟢 Estado:      {status}")
-            print(f"   👤 Asignado:    {assignees_str}")
-            print(f"   📅 Inicio:      {start_date_str} 🟢")
-            print(f"   📅 Vence:       {due_date_str} 🔴")
-            print(f"   ⚡ Prioridad:   {priority}")
-            print(f"   📝 Descripción: {desc_preview}")
+            print(f"   📂 Activity:    {name}")
+            print(f"   🟢 Status:      {status}")
+            print(f"   👤 Assignees:   {assignees_str}")
+            print(f"   📅 Start:       {start_date_str} 🟢")
+            print(f"   📅 Due:         {due_date_str} 🔴")
+            print(f"   ⚡ Priority:    {priority}")
+            print(f"   🔗 Depends On:  {dep_info['depends_on_ids'] or 'None'}")
+            print(f"   📝 Description: {desc_preview}")
 
             if comments_list:
-                print(f"   💬 Últimos Comentarios ({len(comments_list)}):")
+                print(f"   💬 Latest Comments ({len(comments_list)}):")
                 for c in comments_list:
                     print(f"      • {c}")
             else:
-                print(f"   💬 Comentarios: Sin comentarios registrados")
+                print(f"   💬 Comments: No comments registered")
 
             print(f"{'-'*70}")
 
             structured_activities.append({
-                "ID": task_id,
-                "Tipo": "Subtarea" if parent_id else "Principal",
-                "Padre_ID": parent_id,
-                "Nombre": name,
-                "Estado": status,
-                "Responsables": assignees_str,
-                "Fecha_Inicio": start_date_str,
-                "Fecha_Vencimiento": due_date_str,
-                "Prioridad": priority,
-                "Descripcion": desc,
-                "Comentarios": comments_list
+                "id": task_id,
+                "task_type": "Subtask" if parent_id else "Parent",
+                "parent_id": parent_id,
+                "depends_on": dep_info["depends_on_ids"],
+                "blocking": dep_info["blocking_ids"],
+                "name": name,
+                "status": status,
+                "assignees": assignees_str,
+                "start_date": start_date_str,
+                "due_date": due_date_str,
+                "priority": priority,
+                "description": desc,
+                "comments": comments_list,
+                "dependencies_raw": dep_info["raw_dependencies"]
             })
 
         return structured_activities
