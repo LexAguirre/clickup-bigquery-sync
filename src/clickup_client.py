@@ -89,6 +89,67 @@ class ClickUpAPI:
         url = f"{CLICKUP_BASE_URL}/list/{list_id}/task"
         return self._request_with_retry("POST", url, json=payload)
 
+    def update_task_dates(self, task_id: str, start_date_ms: Optional[int] = None, due_date_ms: Optional[int] = None) -> bool:
+        """
+        Updates start_date and/or due_date for a task in ClickUp.
+        Payload expects {"start_date": ms, "due_date": ms} via PUT /task/{task_id}.
+        """
+        url = f"{CLICKUP_BASE_URL}/task/{task_id}"
+        payload = {}
+        if start_date_ms is not None:
+            payload["start_date"] = int(start_date_ms)
+            payload["start_date_time"] = False
+        if due_date_ms is not None:
+            payload["due_date"] = int(due_date_ms)
+            payload["due_date_time"] = False
+
+        if not payload:
+            return True
+
+        response = self._request_with_retry("PUT", url, json=payload)
+        if response and response.status_code in [200, 201]:
+            return True
+        if response is not None:
+            print(f"❌ ClickUp API Error ({response.status_code}): {response.text}")
+        return False
+
+    def create_dependency(self, blocked_task_id: str, blocking_task_id: str) -> bool:
+        """Links two tasks in ClickUp where blocked_task_id becomes 'Blocked by' blocking_task_id."""
+        url = f"{CLICKUP_BASE_URL}/task/{blocked_task_id}/dependency"
+        payload = {
+            "depends_on": str(blocking_task_id).strip()
+        }
+        response = self._request_with_retry("POST", url, json=payload)
+        if response and response.status_code in [200, 201]:
+            print(f"    🔗 Dependency created: {blocked_task_id} blocked by {blocking_task_id}")
+            return True
+        else:
+            error_text = response.text if response else "No response"
+            print(f"    ⚠️ Error linking dependency ({response.status_code if response else 'ERR'}): {error_text}")
+            return False
+
+    def update_task_description(self, task_id: str, markdown_description: str) -> bool:
+        """
+        Updates the markdown description for a task in ClickUp.
+        Payload expects {"markdown_description": text} via PUT /task/{task_id}.
+        """
+        url = f"{CLICKUP_BASE_URL}/task/{task_id}"
+        payload = {"markdown_description": markdown_description}
+        response = self._request_with_retry("PUT", url, json=payload)
+        if response and response.status_code in [200, 201]:
+            return True
+        if response is not None:
+            print(f"❌ ClickUp API Error ({response.status_code}): {response.text}")
+        return False
+
+    def get_task_details(self, task_id: str) -> Optional[Dict[str, Any]]:
+        """Retrieves details of a specific task in ClickUp."""
+        url = f"{CLICKUP_BASE_URL}/task/{task_id}"
+        response = self._request_with_retry("GET", url)
+        if response and response.status_code == 200:
+            return response.json()
+        return None
+
     def update_task_time_estimate(self, task_id: str, time_estimate_ms: int) -> bool:
         """
         Updates the time estimate (Duración estimada) for a task in ClickUp.

@@ -1,5 +1,6 @@
 import argparse
 import os
+import re
 import time
 from typing import Any, Dict, List, Optional
 
@@ -13,17 +14,45 @@ from src.config import (
     MS_USER_EMAIL,
     load_list_mappings,
 )
+from src.gcs_client import GoogleStorage
 from src.gemini_datastore_client import GeminiDatastoreManager
+from src.gemini_story_generator import GeminiStoryGenerator
 from src.ms_graph_client import MSGraphClient
 from src.utils import (
     calculate_status_progress,
+    check_weekend_date,
     clickup_ms_to_excel_hours,
+    excel_date_to_clickup_ms,
     excel_hours_to_clickup_ms,
     format_assignees,
     format_tags,
     format_timestamp_date_only,
     map_clickup_status_to_excel,
+    parse_excel_date,
 )
+
+STATUS_MAP = {
+    "PENDIENTE": "pendiente",
+    "PENDING": "pendiente",
+    "EN PROCESO": "en proceso",
+    "IN PROGRESS": "en proceso",
+    "TESTING": "testing",
+    "DOCUMENTANDO": "documentando",
+    "TICKETS": "tickets",
+    "STOPPER D&A": "stopper d&a",
+    "BLOQUEADO": "bloqueado",
+    "BLOCKED": "bloqueado",
+    "EN REVISIÓN (QA)": "en revisión (qa)",
+    "EN REVISION (QA)": "en revisión (qa)",
+    "QA": "en revisión (qa)",
+    "DEV": "dev",
+    "DESARROLLO": "dev",
+    "READY TO PUBLISH": "ready to publish",
+    "RECHAZADO": "rechazado",
+    "FINALIZADO": "finalizado",
+    "DONE": "finalizado",
+    "COMPLETADO": "finalizado"
+}
 
 
 def get_config_mappings(config_file: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
@@ -39,6 +68,7 @@ def get_config_mappings(config_file: Optional[str] = None) -> Dict[str, Dict[str
             result[lid] = item
     return result
 
+
 def parse_list_ids_arg(arg_value: Optional[str], config_file: Optional[str] = None) -> List[str]:
     """
     Parses list IDs from command line argument (comma-separated or single),
@@ -53,11 +83,52 @@ def parse_list_ids_arg(arg_value: Optional[str], config_file: Optional[str] = No
         
     return CLICKUP_LIST_IDS
 
+
+def clean_row_str(row: pd.Series, col_name: str) -> str:
+    """Helper to safely extract string from Pandas cell."""
+    val = row.get(col_name, "")
+    return "" if pd.isna(val) or str(val).strip().lower() in ["nan", "none", "null"] else str(val).strip()
+
+
+def parse_multiple_assignees(row: pd.Series, clickup_api: ClickUpAPI) -> List[int]:
+    """Extracts emails from cell, searches ClickUp user IDs, and returns list of IDs."""
+    emails_str = clean_row_str(row, "CORREO RESPONSABLE")
+    assignee_ids = []
+    if emails_str:
+        email_list = [email.strip() for email in emails_str.split(',') if email.strip()]
+        for email in email_list:
+            user_id = clickup_api.get_clickup_userid_by_email(email)
+            if user_id:
+                assignee_ids.append(user_id)
+    return assignee_ids
+
+
+def parse_tags_list(row: pd.Series) -> List[str]:
+    """Extracts, splits, and cleans tags into a list of unique tag names."""
+    tags_str = clean_row_str(row, "TAGS")
+    if tags_str:
+        return list({tag.strip() for tag in tags_str.split(',') if tag.strip()})
+    return []
+
+
+def parse_priority_val(row: pd.Series) -> Optional[int]:
+    """Validates ClickUp task priority mapping (1-4 integer range)."""
+    priority_val = row.get("PRIORIDAD", "")
+    try:
+        priority_int = int(float(priority_val))
+        if priority_int in [1, 2, 3, 4]:
+            return priority_int
+    except (ValueError, TypeError):
+        pass
+    return None
+
+
 def run_diagnose():
     """Runs the hierarchical access diagnostic for ClickUp Workspace."""
     print("\n--- Mode: Workspace Diagnostic ---")
     client = ClickUpAPI()
     client.explore_and_diagnose_access()
+
 
 def run_search_excel(file_name: str, user_email: Optional[str] = None):
     """
@@ -81,6 +152,7 @@ def run_search_excel(file_name: str, user_email: Optional[str] = None):
             print(f"{idx:<4} | {item['name']:<45} | {item['id']:<36}")
             print(f"     Path: {item['webUrl']}\n")
 
+
 def run_fetch_activities(list_ids: List[str], sync_bq: bool = False, inter_list_delay: float = 1.5):
     """
     Extracts activities from multiple ClickUp List_IDs and optionally syncs them with BigQuery.
@@ -96,153 +168,132 @@ def run_fetch_activities(list_ids: List[str], sync_bq: bool = False, inter_list_
         print(f"\n----------------------------------------------------------------------")
         print(f"📌 [{idx}/{len(list_ids)}] Processing List ID: {list_id}")
         print(f"----------------------------------------------------------------------")
+        
+        raw_tasks = clickup_client.get_tasks_in_list(list_id)
+        if not raw_tasks:
+            print(f"⚠️ No tasks found or failed to fetch tasks for list {list_id}.")
+            continue
 
-        activities = clickup_client.parse_and_show_activities(list_id)
+        structured_data = clickup_client.display_and_parse_activities(raw_tasks, max_comments=3, comment_delay=0.1)
+        results[list_id] = structured_data
 
-        if not activities:
-            print(f"⚠️ No activities retrieved for List ID: {list_id}")
-        else:
-            df = pd.DataFrame(activities)
-            results[list_id] = df
-            print(f"✅ Successfully retrieved {len(df)} activities for List ID: {list_id}")
-            print(df.head(10))
-
-            if sync_bq and bq_manager:
-                print(f"\n--- Syncing activities with BigQuery ---")
-                table_name = clickup_client.get_table_name_for_list(list_id)
-                bq_manager.sync_activities(table_name, activities, list_id=list_id)
+        if sync_bq and bq_manager and structured_data:
+            table_name = clickup_client.get_table_name_for_list(list_id)
+            print(f"\n🚀 Syncing list {list_id} with BigQuery Table '{table_name}'...")
+            bq_manager.sync_activities(structured_data, table_name=table_name)
 
         if idx < len(list_ids) and inter_list_delay > 0:
-            print(f"⏳ Preventive pause of {inter_list_delay}s before the next list...")
+            print(f"⏱️ Sleeping for {inter_list_delay:.1f} seconds to respect API rate limits...")
             time.sleep(inter_list_delay)
 
+    print(f"\n✅ Processing completed for all {len(list_ids)} list(s).")
     return results
 
-def get_excel_column_letter(df: pd.DataFrame, target_column_name: str) -> Optional[str]:
-    """
-    Finds the 1-based column index in Excel for target_column_name and converts it to letter (e.g. A, B... Z, AA).
-    """
-    cols = list(df.columns)
-    for idx, col in enumerate(cols):
-        if str(col).strip().upper() == target_column_name.strip().upper():
-            col_num = idx + 1
-            string = ""
-            while col_num > 0:
-                col_num, remainder = divmod(col_num - 1, 26)
-                string = chr(65 + remainder) + string
-            return string
-    return None
 
 def sync_clickup_to_excel(
     list_id: str,
-    raw_tasks: List[dict],
+    raw_tasks: List[Dict[str, Any]],
     drive_item_id: Optional[str] = None,
     user_email: Optional[str] = None,
     sheet_name: str = "Tareas"
 ):
     """
-    Reverse Sync: Reads the Excel file on OneDrive via MSGraph, finds rows matching CLICKUP ID,
-    and updates status, start_date, due_date, RESPONSABLE, and CORREO RESPONSABLE in Excel Online.
+    Reads ClickUp tasks for list_id and updates corresponding Excel Online rows matched by CLICKUP ID.
+    Updates Status, Start Date, Due Date, Assignees, Duration (Hours), Tags, and % Avance.
     """
-    print(f"\n📊 Starting Excel reverse sync for List ID '{list_id}'...")
+    if not raw_tasks:
+        print(f"⚠️ No tasks found to update Excel for list {list_id}.")
+        return
+
+    print(f"\n--- Syncing ClickUp Tasks -> Excel Online (List ID: {list_id}) ---")
     try:
-        ms_client = MSGraphClient(drive_item_id=drive_item_id, user_email=user_email)
-        df_excel = ms_client.download_excel_dataframe(sheet_name=sheet_name)
+        ms_client = MSGraphClient(user_email=user_email, drive_item_id=drive_item_id)
     except Exception as e:
-        print(f"⚠️ Could not download Excel file from OneDrive/MS Graph: {e}")
-        print("   Skipping Excel update step for this list.")
+        print(f"❌ Failed to initialize MS Graph client: {e}")
         return
 
-    if "CLICKUP ID" not in df_excel.columns:
-        print("⚠️ Excel sheet does not contain a 'CLICKUP ID' column. Skipping Excel reverse sync.")
+    excel_df = ms_client.get_excel_data(sheet_name=sheet_name)
+    if excel_df.empty:
+        print(f"⚠️ Excel worksheet '{sheet_name}' is empty or could not be loaded.")
         return
 
-    col_responsable_letter = get_excel_column_letter(df_excel, "RESPONSABLE")
-    col_correo_letter = get_excel_column_letter(df_excel, "CORREO RESPONSABLE")
-    col_horas_letter = get_excel_column_letter(df_excel, "HORAS")
-    col_tags_letter = get_excel_column_letter(df_excel, "TAGS")
-    col_porcentaje_letter = get_excel_column_letter(df_excel, "% AVANCE") or get_excel_column_letter(df_excel, "PORCENTAJEDEAVANCE") or get_excel_column_letter(df_excel, "PORCENTAJE DE AVANCE")
+    col_names = list(excel_df.columns)
+    
+    clickup_id_col = None
+    for col in col_names:
+        if str(col).strip().upper() == "CLICKUP ID":
+            clickup_id_col = col
+            break
 
-    df_excel["CLICKUP ID"] = df_excel["CLICKUP ID"].fillna("").astype(str).str.strip()
+    if not clickup_id_col:
+        print(f"❌ Excel worksheet does not contain a 'CLICKUP ID' column.")
+        return
 
-    # Build lookup dictionary for ClickUp tasks: {clickup_id: task_dict}
-    task_map = {str(t.get("id")).strip(): t for t in raw_tasks if t.get("id")}
+    excel_map = {}
+    for idx, row in excel_df.iterrows():
+        cid = str(row.get(clickup_id_col, "")).strip()
+        if cid and cid.lower() != "nan":
+            excel_map[cid] = idx + 2
+
+    print(f"📋 Found {len(excel_map)} task link(s) in Excel sheet '{sheet_name}'.")
 
     updated_count = 0
-    # Header is line 2 (1-based row=2 in Excel), so data row index 0 corresponds to Excel row=3
-    for idx, row in df_excel.iterrows():
-        clickup_id_excel = str(row.get("CLICKUP ID", "")).strip()
-        if not clickup_id_excel or clickup_id_excel not in task_map:
+    for task in raw_tasks:
+        tid = task.get("id")
+        if not tid or tid not in excel_map:
             continue
 
-        task_data = task_map[clickup_id_excel]
-        excel_row_num = idx + 3
-
-        # Prepare new status and dates
-        cu_status_raw = task_data.get("status", {}).get("status") if isinstance(task_data.get("status"), dict) else task_data.get("status")
-        new_status = map_clickup_status_to_excel(cu_status_raw)
-
-        start_raw = task_data.get("start_date")
-        new_start = format_timestamp_date_only(start_raw)
-
-        due_raw = task_data.get("due_date")
-        new_due = format_timestamp_date_only(due_raw)
-
-        # Prepare new assignees (RESPONSABLE & CORREO RESPONSABLE)
-        assignees_raw = task_data.get("assignees", [])
-        formatted_assignees = format_assignees(assignees_raw)
-        new_responsable = formatted_assignees["names"]
-        new_correo = formatted_assignees["emails"]
-
-        # Prepare HORAS (Time Estimate in ClickUp -> Excel HORAS)
-        ms_estimate = task_data.get("time_estimate")
-        new_horas = clickup_ms_to_excel_hours(ms_estimate) if ms_estimate is not None else None
-
-        # Prepare TAGS (ClickUp tags -> Excel TAGS)
-        tags_raw = task_data.get("tags", [])
-        new_tags = format_tags(tags_raw)
-
-        # Prepare % AVANCE (Percentage calculated from status & special backend rules)
-        # Check special flags from task or custom fields if available
-        curr_excel_prog = row.get("% AVANCE") if "% AVANCE" in row else row.get("PORCENTAJE DE AVANCE")
-        new_porcentaje = calculate_status_progress(
-            status_raw=cu_status_raw,
-            current_excel_progress=curr_excel_prog
-        )
-
-        print(
-            f"   🔄 Updating Excel Row {excel_row_num} (ClickUp ID: {clickup_id_excel}): "
-            f"Status='{new_status}', Start='{new_start}', Due='{new_due}', "
-            f"Responsable='{new_responsable}', Correo='{new_correo}', "
-            f"Horas={new_horas}, Tags='{new_tags}', % Avance={new_porcentaje*100:.0f}%"
-        )
+        excel_row_index = excel_map[tid]
         
-        ok = ms_client.update_excel_row_task_data(
-            row_index=excel_row_num,
-            status=new_status,
-            start_date=new_start,
-            due_date=new_due,
-            responsable=new_responsable if col_responsable_letter else None,
-            correo_responsable=new_correo if col_correo_letter else None,
-            horas=new_horas if col_horas_letter else None,
-            tags=new_tags if col_tags_letter else None,
-            porcentaje_avance=new_porcentaje if col_porcentaje_letter else None,
-            col_responsable=col_responsable_letter,
-            col_correo=col_correo_letter,
-            col_horas=col_horas_letter,
-            col_tags=col_tags_letter,
-            col_porcentaje=col_porcentaje_letter,
-            sheet_name=sheet_name
-        )
-        if ok:
-            updated_count += 1
-        time.sleep(0.3)
+        status_obj = task.get("status", {})
+        status_name = status_obj.get("status", "") if isinstance(status_obj, dict) else str(status_obj)
+        excel_status = map_clickup_status_to_excel(status_name)
+        progress_val = calculate_status_progress(status_name)
 
-    print(f"✅ Excel reverse sync completed for List ID '{list_id}': {updated_count} row(s) updated.")
+        start_date_ms = task.get("start_date")
+        due_date_ms = task.get("due_date")
+        time_estimate_ms = task.get("time_estimate")
+        assignees_list = task.get("assignees", [])
+        tags_list = task.get("tags", [])
+
+        excel_start_str = format_timestamp_date_only(start_date_ms)
+        excel_due_str = format_timestamp_date_only(due_date_ms)
+        horas_estimadas = clickup_ms_to_excel_hours(time_estimate_ms)
+        
+        assignees_names_str, assignees_emails_str = format_assignees(assignees_list)
+        tags_str = format_tags(tags_list)
+
+        ms_client.update_excel_cell_online(excel_row_index, 6, excel_status, sheet_name=sheet_name)
+        
+        if progress_val is not None:
+            ms_client.update_excel_cell_online(excel_row_index, 7, progress_val, sheet_name=sheet_name)
+
+        if excel_start_str:
+            ms_client.update_excel_cell_online(excel_row_index, 17, excel_start_str, sheet_name=sheet_name)
+        if excel_due_str:
+            ms_client.update_excel_cell_online(excel_row_index, 18, excel_due_str, sheet_name=sheet_name)
+            
+        if horas_estimadas is not None:
+            ms_client.update_excel_cell_online(excel_row_index, 20, horas_estimadas, sheet_name=sheet_name)
+
+        if assignees_names_str:
+            ms_client.update_excel_cell_online(excel_row_index, 24, assignees_names_str, sheet_name=sheet_name)
+        if assignees_emails_str:
+            ms_client.update_excel_cell_online(excel_row_index, 25, assignees_emails_str, sheet_name=sheet_name)
+
+        if tags_str:
+            ms_client.update_excel_cell_online(excel_row_index, 31, tags_str, sheet_name=sheet_name)
+
+        updated_count += 1
+        print(f"   ✅ Updated Excel row {excel_row_index} for Task '{task.get('name')}' ({tid}) [Status: '{excel_status}', Progress: {progress_val}%, Assignee: '{assignees_names_str}', Tags: '{tags_str}']")
+
+    print(f"✨ Successfully updated {updated_count} task(s) in Excel Online.")
+
 
 def run_sync_excel_to_clickup(
     list_ids: List[str],
     update_duration: bool = True,
+    update_dates: bool = False,
     inter_list_delay: float = 1.5,
     drive_item_id: Optional[str] = None,
     user_email: Optional[str] = None,
@@ -250,8 +301,9 @@ def run_sync_excel_to_clickup(
     config_file: Optional[str] = None
 ):
     """
-    Forward Sync (Excel -> ClickUp): Reads the Excel file via MS Graph and updates requested task fields in ClickUp
-    for matching CLICKUP ID rows. Currently supports updating 'time_estimate' (Duración estimada) using the 'HORAS' column.
+    Reads Excel data from OneDrive and updates ClickUp tasks with:
+    1. Duración estimada (time_estimate) using HORAS column.
+    2. Start date and Due date using INICIO ACT and FIN ACT columns.
     """
     print(f"\n--- Mode: Syncing Excel -> ClickUp Tickets ({len(list_ids)} List(s)) ---")
     clickup_client = ClickUpAPI()
@@ -260,70 +312,101 @@ def run_sync_excel_to_clickup(
     for idx, list_id in enumerate(list_ids, start=1):
         print(f"\n======================================================================")
         print(f"📌 [{idx}/{len(list_ids)}] Processing List ID: {list_id}")
-        print(f"======================================================================\n")
+        print(f"======================================================================")
 
         list_cfg = cfg_map.get(list_id, {})
         target_drive_id = list_cfg.get("drive_item_id") or drive_item_id
         target_email = list_cfg.get("user_email") or user_email
         target_sheet = list_cfg.get("sheet_name") or sheet_name
 
-        if not target_drive_id:
-            print(f"⚠️ No drive_item_id configured for List ID '{list_id}'. Skipping Excel -> ClickUp sync.")
-            continue
-
         try:
-            ms_client = MSGraphClient(drive_item_id=target_drive_id, user_email=target_email)
-            df_excel = ms_client.download_excel_dataframe(sheet_name=target_sheet)
+            ms_client = MSGraphClient(user_email=target_email, drive_item_id=target_drive_id)
+            excel_df = ms_client.get_excel_data(sheet_name=target_sheet)
         except Exception as e:
-            print(f"❌ Error downloading Excel file from OneDrive for List ID '{list_id}': {e}")
+            print(f"❌ Failed to load Excel Online for list {list_id}: {e}")
             continue
 
-        if "CLICKUP ID" not in df_excel.columns:
-            print(f"⚠️ Excel sheet '{target_sheet}' does not contain 'CLICKUP ID'. Skipping List ID '{list_id}'.")
+        if excel_df.empty:
+            print(f"⚠️ Excel sheet '{target_sheet}' is empty for list {list_id}.")
             continue
 
-        if update_duration and "HORAS" not in df_excel.columns:
-            print(f"⚠️ Excel sheet '{target_sheet}' does not contain 'HORAS' column. Skipping duration update.")
+        clickup_id_col = None
+        horas_col = None
+        inicio_act_col = None
+        fin_act_col = None
+
+        for col in excel_df.columns:
+            clean_c = str(col).strip().upper()
+            if clean_c == "CLICKUP ID":
+                clickup_id_col = col
+            elif clean_c == "HORAS":
+                horas_col = col
+            elif clean_c == "INICIO ACT":
+                inicio_act_col = col
+            elif clean_c == "FIN ACT":
+                fin_act_col = col
+
+        if not clickup_id_col:
+            print(f"❌ 'CLICKUP ID' column not found in Excel sheet '{target_sheet}'. Skipping list.")
             continue
 
-        try:
-            raw_tasks = clickup_client.get_tasks_in_list(list_id)
-            valid_task_ids = {str(t.get("id")).strip() for t in raw_tasks if t.get("id")}
-        except Exception as e:
-            print(f"⚠️ Could not fetch active tasks for List ID '{list_id}': {e}")
-            valid_task_ids = set()
+        success_count = 0
+        failed_count = 0
 
-        updated_count = 0
-        df_excel["CLICKUP ID"] = df_excel["CLICKUP ID"].fillna("").astype(str).str.strip()
-
-        for excel_idx, row in df_excel.iterrows():
-            clickup_id = str(row.get("CLICKUP ID", "")).strip()
-            if not clickup_id or clickup_id.lower() == "nan":
+        for excel_idx, row in excel_df.iterrows():
+            cid = str(row.get(clickup_id_col, "")).strip()
+            if not cid or cid.lower() == "nan":
                 continue
 
-            if valid_task_ids and clickup_id not in valid_task_ids:
-                print(f"   ⚠️ Task ID '{clickup_id}' no existe o fue eliminada en ClickUp. Omitiendo...")
-                continue
+            excel_row_num = excel_idx + 2
 
-            if update_duration:
-                horas_val = row.get("HORAS")
-                time_ms = excel_hours_to_clickup_ms(horas_val)
-                if time_ms is not None:
-                    hours_display = float(horas_val)
-                    print(f"   ⏱️ Updating ClickUp Task ID '{clickup_id}': Duración estimada = {hours_display} hrs ({time_ms} ms)...")
-                    ok = clickup_client.update_task_time_estimate(clickup_id, time_ms)
-                    if ok:
-                        updated_count += 1
-                        print(f"   ✅ Task '{clickup_id}' duration updated successfully.")
+            if update_duration and horas_col:
+                horas_val = row.get(horas_col)
+                if pd.notna(horas_val) and str(horas_val).strip() != "":
+                    try:
+                        time_ms = excel_hours_to_clickup_ms(horas_val)
+                        if time_ms is not None:
+                            horas_float = float(horas_val)
+                            print(f"   ⏱️ Updating ClickUp Task ID '{cid}': Duración estimada = {horas_float} hrs ({time_ms} ms)...")
+                            res = clickup_client.update_task_time_estimate(cid, time_ms)
+                            if res:
+                                print(f"   ✅ Successfully updated duration for task '{cid}'.")
+                                success_count += 1
+                            else:
+                                print(f"   ❌ Failed to update duration for task '{cid}'.")
+                                failed_count += 1
+                    except Exception as e:
+                        print(f"   ❌ Error updating duration for task '{cid}': {e}")
+                        failed_count += 1
+
+            if update_dates:
+                start_val = row.get(inicio_act_col) if inicio_act_col else None
+                due_val = row.get(fin_act_col) if fin_act_col else None
+
+                start_ms = parse_excel_date(start_val)
+                due_ms = parse_excel_date(due_val)
+
+                if start_val is not None:
+                    check_weekend_date(start_val, f"Fila {excel_row_num} (INICIO ACT - {start_val})")
+                if due_val is not None:
+                    check_weekend_date(due_val, f"Fila {excel_row_num} (FIN ACT - {due_val})")
+
+                if start_ms is not None or due_ms is not None:
+                    print(f"   📅 Updating ClickUp Task ID '{cid}': Start Date MS = {start_ms}, Due Date MS = {due_ms}...")
+                    res = clickup_client.update_task_dates(cid, start_date_ms=start_ms, due_date_ms=due_ms)
+                    if res:
+                        print(f"   ✅ Successfully updated dates for task '{cid}'.")
+                        success_count += 1
                     else:
-                        print(f"   ❌ Failed to update duration for task '{clickup_id}'.")
-                    time.sleep(0.3)
+                        print(f"   ❌ Failed to update dates for task '{cid}'.")
+                        failed_count += 1
 
-        print(f"✅ Excel -> ClickUp sync completed for List ID '{list_id}': {updated_count} task(s) updated.")
+        print(f"\n✨ List {list_id} sync finished. Successful updates: {success_count}, Failures: {failed_count}.")
 
         if idx < len(list_ids) and inter_list_delay > 0:
-            print(f"\n⏳ Preventive pause of {inter_list_delay}s before processing next list...")
+            print(f"⏱️ Sleeping for {inter_list_delay:.1f} seconds before next list...")
             time.sleep(inter_list_delay)
+
 
 def run_sync_dataframe_to_bigquery(
     list_ids: List[str],
@@ -335,49 +418,40 @@ def run_sync_dataframe_to_bigquery(
     config_file: Optional[str] = None
 ):
     """
-    Dedicated process: Extracts activities from multiple ClickUp lists,
-    converts them to Pandas DataFrames, sends/updates directly to BigQuery,
-    and optionally reverse-syncs status, dates, and assignees back to OneDrive Excel using CLICKUP ID.
-    Per-list drive_item_id and user_email are retrieved from JSON config if present.
+    Extracts ClickUp activities, generates Pandas DataFrames, and loads them into BigQuery.
+    Optionally updates status, start_date, due_date, assignees, duration, tags, and % avance in Excel Online.
     """
-    print(f"\n--- Mode: Extraction & Sending Pandas DataFrames to BigQuery ({len(list_ids)} List(s)) ---")
+    print(f"\n--- Mode: DataFrame -> BigQuery Sync ({len(list_ids)} List(s)) ---")
     clickup_client = ClickUpAPI()
     bq_manager = BigQuerySyncManager()
     cfg_map = get_config_mappings(config_file)
-    
-    results = {}
 
     for idx, list_id in enumerate(list_ids, start=1):
-        print(f"\n======================================================================")
+        print(f"\n----------------------------------------------------------------------")
         print(f"📌 [{idx}/{len(list_ids)}] Processing List ID: {list_id}")
-        print(f"======================================================================\n")
+        print(f"----------------------------------------------------------------------")
 
-        print(f"1. Fetching raw tasks and activities from ClickUp...")
         raw_tasks = clickup_client.get_tasks_in_list(list_id)
-        activities = clickup_client.parse_and_show_activities(list_id)
-        
-        if not activities:
-            print(f"❌ No activities found for List ID: {list_id}")
-        else:
-            df = pd.DataFrame(activities)
-            results[list_id] = df
-            print(f"2. Pandas DataFrame generated successfully ({len(df)} rows x {len(df.columns)} columns).")
+        if not raw_tasks:
+            print(f"⚠️ No tasks found for list {list_id}.")
+            continue
 
+        structured_data = clickup_client.display_and_parse_activities(raw_tasks, max_comments=3, comment_delay=0.1)
+
+        if structured_data:
             table_name = clickup_client.get_table_name_for_list(list_id)
-            print(f"3. Sending DataFrame to table '{table_name}' in BigQuery...")
-            bq_manager.sync_dataframe(table_name, df, list_id=list_id)
+            df = bq_manager.create_dataframe(structured_data)
+            print(f"📊 DataFrame generated with {len(df)} rows and {len(df.columns)} columns.")
+            
+            bq_manager.sync_activities(structured_data, table_name=table_name)
 
             if update_excel:
-                # Lookup per-list configuration from JSON file if available
                 list_cfg = cfg_map.get(list_id, {})
                 target_drive_id = list_cfg.get("drive_item_id") or drive_item_id
                 target_email = list_cfg.get("user_email") or user_email
                 target_sheet = list_cfg.get("sheet_name") or sheet_name
 
-                if not target_drive_id:
-                    print(f"⚠️ No drive_item_id configured for List ID '{list_id}'. Skipping Excel update for this list.")
-                else:
-                    print(f"4. Updating Excel Online task status, dates & assignees via CLICKUP ID (Drive Item ID: {target_drive_id})...")
+                if target_drive_id:
                     sync_clickup_to_excel(
                         list_id=list_id,
                         raw_tasks=raw_tasks,
@@ -385,12 +459,15 @@ def run_sync_dataframe_to_bigquery(
                         user_email=target_email,
                         sheet_name=target_sheet
                     )
+                else:
+                    print(f"⚠️ --update-excel requested but no drive_item_id configured for list {list_id}.")
 
         if idx < len(list_ids) and inter_list_delay > 0:
-            print(f"\n⏳ Preventive pause of {inter_list_delay}s before processing next list...")
+            print(f"⏱️ Sleeping for {inter_list_delay:.1f} seconds to respect API rate limits...")
             time.sleep(inter_list_delay)
 
-    return results
+    print(f"\n✅ All DataFrames processed and synced successfully.")
+
 
 def run_sync_datastore(
     list_ids: List[str],
@@ -402,14 +479,16 @@ def run_sync_datastore(
     config_file: Optional[str] = None
 ):
     """
-    Dedicated process: Extracts activities from ClickUp lists, syncs them to BigQuery (and optionally Excel),
-    and imports/configures them into a Gemini Enterprise Structured Data Store.
+    Extracts ClickUp activities to BigQuery, and triggers Vertex AI Search / Gemini Enterprise Datastore Sync.
+    Optionally updates status and dates in Excel Online.
     """
-    print(f"\n--- Mode: Syncing ClickUp -> BigQuery -> Gemini Enterprise Datastore ({len(list_ids)} List(s)) ---")
-    
-    # Step 1: Execute ClickUp -> BigQuery Sync
+    print(f"\n--- Mode: Gemini Enterprise Structured Datastore Sync ({len(list_ids)} List(s)) ---")
+    clickup_client = ClickUpAPI()
+    ds_manager = GeminiDatastoreManager()
+    cfg_map = get_config_mappings(config_file)
+
     if sync_bq:
-        print("\n📥 Step 1/2: Updating BigQuery tables with latest ClickUp data...")
+        print("🚀 Step 1: Extracting ClickUp tasks and syncing to BigQuery...")
         run_sync_dataframe_to_bigquery(
             list_ids=list_ids,
             inter_list_delay=inter_list_delay,
@@ -418,36 +497,367 @@ def run_sync_datastore(
             user_email=user_email,
             config_file=config_file
         )
-    
-    # Step 2: Sync BigQuery tables to Gemini Enterprise Datastore
-    print("\n✨ Step 2/2: Connecting BigQuery tables to Gemini Enterprise Structured Datastore...")
-    clickup_client = ClickUpAPI()
-    gemini_mgr = GeminiDatastoreManager()
-    
+    else:
+        print("⏩ Step 1: Skipping BigQuery sync as requested (--skip-bq).")
+
+    print("\n🚀 Step 2: Syncing BigQuery tables to Vertex AI / Gemini Enterprise Data Stores...")
     for idx, list_id in enumerate(list_ids, start=1):
+        print(f"\n----------------------------------------------------------------------")
+        print(f"📌 [{idx}/{len(list_ids)}] Connecting List ID '{list_id}' to Datastore")
+        print(f"----------------------------------------------------------------------")
+
         table_name = clickup_client.get_table_name_for_list(list_id)
-        print(f"\n🔗 [{idx}/{len(list_ids)}] Connecting BigQuery table '{table_name}' to Gemini Datastore...")
-        gemini_mgr.sync_with_gemini(table_id=table_name)
+        
+        try:
+            target_ds_id = ds_manager.ensure_datastore_exists(base_datastore_id=table_name, display_name=f"ClickUp List {table_name}")
+            ds_manager.sync_bigquery_table_to_datastore(table_name=table_name, datastore_id=target_ds_id)
+        except Exception as e:
+            print(f"❌ Error syncing list {list_id} (table: {table_name}) with Gemini Datastore: {e}")
 
-    print("\n✅ ClickUp -> BigQuery -> Gemini Enterprise Datastore sync triggered successfully!")
+        if idx < len(list_ids) and inter_list_delay > 0:
+            print(f"⏱️ Sleeping for {inter_list_delay:.1f} seconds between datastore sync operations...")
+            time.sleep(inter_list_delay)
 
-def main():
-    parser = argparse.ArgumentParser(
-        description="CLI for ClickUp, BigQuery, Excel Online & Gemini Enterprise Datastore Integration"
+    print(f"\n✅ All {len(list_ids)} list(s) successfully connected to Gemini Enterprise Structured Data Stores.")
+
+
+def run_update_tasks_from_excel(
+    execution_limit: int = 5,
+    drive_item_id: Optional[str] = None,
+    user_email: Optional[str] = None,
+    sheet_name: str = "Tareas",
+    instruction_path: Optional[str] = None
+):
+    """
+    Reads tasks from Excel Online filtered by 'NEEDS UPDATE' == TRUE, fetches current description from ClickUp,
+    gathers 'UPDATE PROMPT' and media columns, sends to Gemini AI, and updates ClickUp task description.
+    """
+    print("\n🚀 Starting update process: Excel ('NEEDS UPDATE') ➡️ ClickUp...")
+    
+    update_inst_path = instruction_path or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "instructions",
+        "update_task_instruction.txt"
     )
     
-    subparsers = parser.add_subparsers(dest="command", help="Command to execute")
-    
+    ms_client = MSGraphClient(user_email=user_email, drive_item_id=drive_item_id)
+    clickup_api = ClickUpAPI()
+    story_gen = GeminiStoryGenerator(instruction_path=update_inst_path)
+    story_gen.start_chat()
+
+    df_raw = ms_client.get_excel_data(sheet_name=sheet_name)
+    if df_raw.empty:
+        print(f"⚠️ Excel sheet '{sheet_name}' is empty.")
+        return
+
+    # Look for 'NEEDS UPDATE' column (case-insensitive)
+    needs_update_col = None
+    update_prompt_col = None
+    clickup_id_col = None
+
+    for col in df_raw.columns:
+        c_upper = str(col).strip().upper()
+        if c_upper == "NEEDS UPDATE":
+            needs_update_col = col
+        elif c_upper == "UPDATE PROMPT":
+            update_prompt_col = col
+        elif c_upper == "CLICKUP ID":
+            clickup_id_col = col
+
+    if not needs_update_col or not clickup_id_col:
+        print("❌ Required columns 'NEEDS UPDATE' or 'CLICKUP ID' not found in Excel sheet.")
+        return
+
+    processed_count = 0
+    updated_count = 0
+
+    for index, row in df_raw.iterrows():
+        excel_row_num = index + 2
+        needs_update_val = row.get(needs_update_col)
+        clickup_id = str(row.get(clickup_id_col, "")).strip()
+
+        # Check if row needs update (Boolean True, 'TRUE', 'SI', 1)
+        is_needs_update = False
+        if pd.notna(needs_update_val):
+            val_str = str(needs_update_val).strip().upper()
+            if val_str in ["TRUE", "VERDADERO", "SI", "YES", "1"]:
+                is_needs_update = True
+            elif isinstance(needs_update_val, bool) and needs_update_val:
+                is_needs_update = True
+
+        if not is_needs_update or not clickup_id or clickup_id.lower() == "nan":
+            continue
+
+        processed_count += 1
+        print(f"\n📌 [{processed_count}] Processing update for Excel Row {excel_row_num} (ClickUp ID: {clickup_id})...")
+
+        # 1. Fetch task details from ClickUp
+        task_details = clickup_api.get_task_details(clickup_id)
+        if not task_details:
+            print(f"❌ Could not fetch ClickUp task details for ID '{clickup_id}'.")
+            continue
+
+        current_description = task_details.get("text_content") or task_details.get("description") or ""
+        update_prompt = clean_row_str(row, update_prompt_col) if update_prompt_col else ""
+
+        # 2. Build AI context
+        ai_content = []
+        prompt_text = (
+            f"Here is the CURRENT task description in ClickUp:\n"
+            f"```markdown\n{current_description}\n```\n\n"
+            f"Here are the NEW UPDATE INSTRUCTIONS / PROMPT:\n"
+            f"{update_prompt}\n\n"
+            f"Please update and rewrite the task description according to the new requirements while preserving the required Markdown structure."
+        )
+        ai_content.append(prompt_text)
+
+        # 3. Attach media parts
+        for media_col in ["LINK IMAGENES", "LINK TRANSCRIPCION", "LINK CODIGO"]:
+            links = row.get(media_col, "")
+            parts = story_gen.prepare_multimedia_parts(links)
+            ai_content.extend(parts)
+
+        # 4. Generate updated description with Gemini
+        print(f"🤖 Generating updated description with Gemini AI...")
+        ai_response = story_gen.send_chat_message(ai_content)
+        new_description = getattr(ai_response, "text", str(ai_response))
+
+        # 5. Update ClickUp Task Description
+        print(f"📤 Updating ClickUp task '{clickup_id}' description...")
+        success = clickup_api.update_task_description(clickup_id, new_description)
+
+        if success:
+            updated_count += 1
+            print(f"✅ ClickUp Task ID '{clickup_id}' description successfully updated.")
+            
+            # Optionally uncheck 'NEEDS UPDATE' cell in Excel Online (Col index for NEEDS UPDATE)
+            # Find 1-based column index of NEEDS UPDATE
+            needs_update_col_idx = list(df_raw.columns).index(needs_update_col) + 1
+            ms_client.update_excel_cell_online(excel_row_num, needs_update_col_idx, False, sheet_name=sheet_name)
+        else:
+            print(f"❌ Failed to update description for ClickUp Task ID '{clickup_id}'.")
+
+        if processed_count >= execution_limit:
+            print(f"\n🛑 Reached execution limit of {execution_limit} update tasks.")
+            break
+
+    if processed_count > 0:
+        story_gen.print_metrics_summary()
+        print(f"✨ Successfully updated {updated_count}/{processed_count} tasks in ClickUp.")
+    else:
+        print("\nNo rows with 'NEEDS UPDATE' = TRUE and valid 'CLICKUP ID' were found.")
+
+
+def run_create_tasks_from_excel(
+    list_id: str,
+    execution_limit: int = 3,
+    drive_item_id: Optional[str] = None,
+    user_email: Optional[str] = None,
+    sheet_name: str = "Tareas",
+    instruction_path: Optional[str] = None
+):
+    """
+    Reads tasks from Excel Online, uses Gemini AI to generate structured task descriptions,
+    creates ClickUp tasks, writes ClickUp Task IDs back to Excel, and links dependencies.
+    """
+    print(f"\n🚀 Starting integration process: Excel ➡️ ClickUp (Target List ID: {list_id})...")
+    ms_client = MSGraphClient(user_email=user_email, drive_item_id=drive_item_id)
+    clickup_api = ClickUpAPI()
+    story_gen = GeminiStoryGenerator(instruction_path=instruction_path)
+
+    story_gen.start_chat()
+
+    df_raw = ms_client.get_excel_data(sheet_name=sheet_name)
+    if df_raw.empty:
+        print(f"⚠️ Excel sheet '{sheet_name}' is empty.")
+        return
+
+    if "CLICKUP ID" not in df_raw.columns:
+        df_raw["CLICKUP ID"] = ""
+    df_raw["CLICKUP ID"] = df_raw["CLICKUP ID"].fillna("")
+
+    id_map_excel_to_clickup = {}
+    for _, row in df_raw.iterrows():
+        excel_id = str(row.get("ID", "")).strip()
+        clickup_id = str(row.get("CLICKUP ID", "")).strip()
+        if excel_id and clickup_id and clickup_id.lower() != "nan":
+            id_map_excel_to_clickup[excel_id] = clickup_id
+
+    print(f"📋 Linked tasks discovered from previous executions: {len(id_map_excel_to_clickup)}")
+
+    processed_count = 0
+    deferred_dependencies = []
+
+    for index, row in df_raw.iterrows():
+        current_excel_id = str(row.get("ID", "")).strip()
+        existing_clickup_id = str(row.get("CLICKUP ID", "")).strip()
+
+        if existing_clickup_id != "":
+            continue
+
+        processed_count += 1
+
+        ai_content = []
+
+        comments_val = row.get("COMENTARIOS", "")
+        additional_details = (
+            f", Additional details: {str(comments_val).strip()}"
+            if pd.notna(comments_val) and str(comments_val).strip().lower() not in ["nan", ""]
+            else ""
+        )
+
+        area_str = clean_row_str(row, "ÁREA")
+        activity_str = clean_row_str(row, "DESCRIPCIÓN ACTIVIDAD")
+        phase_str = clean_row_str(row, "FASE")
+        tags_str = clean_row_str(row, "TAGS")
+
+        phase_context = f", Project Phase: {phase_str}" if phase_str else ""
+        tags_context = f", Associated Tags: {tags_str}" if tags_str else ""
+
+        prompt = (
+            f"I now need a ticket for {area_str} {phase_context} "
+            f"where the following task is performed: {activity_str}{additional_details}{tags_context}. "
+            f"The response you deliver must be unique since this is not a conversation; "
+            f"it must not contain an introduction or conclusion to the message."
+        )
+        ai_content.append(prompt)
+
+        for media_column in ["LINK IMAGENES", "LINK TRANSCRIPCION", "LINK CODIGO"]:
+            links = row.get(media_column, "")
+            parts = story_gen.prepare_multimedia_parts(links)
+            ai_content.extend(parts)
+
+        print(f"\n🤖 Generating description with Gemini AI for row {index + 2}...")
+        ai_response = story_gen.send_chat_message(ai_content)
+
+        assignee_ids = parse_multiple_assignees(row, clickup_api)
+        final_tags = parse_tags_list(row)
+        priority_clickup = parse_priority_val(row)
+
+        excel_status = str(row.get("ESTATUS", "")).strip().upper()
+        clickup_status = STATUS_MAP.get(excel_status, "pendiente")
+
+        title_id_str = clean_row_str(row, "CLICKUP TITLE ID")
+        task_name = f"{title_id_str} - {activity_str}" if title_id_str else activity_str
+
+        payload = {
+            "name": task_name,
+            "markdown_description": getattr(ai_response, "text", str(ai_response)),
+            "status": clickup_status,
+        }
+        if assignee_ids:
+            payload["assignees"] = assignee_ids
+        if final_tags:
+            payload["tags"] = final_tags
+        if priority_clickup:
+            payload["priority"] = priority_clickup
+
+        start_ms = parse_excel_date(row.get("INICIO ACT"))
+        due_ms = parse_excel_date(row.get("FIN ACT"))
+        if start_ms: payload["start_date"] = start_ms
+        if due_ms: payload["due_date"] = due_ms
+
+        print(f"📤 Creating ClickUp task: '{task_name}'...")
+        response = clickup_api.create_task(list_id, payload)
+
+        if response and response.status_code in [200, 201]:
+            new_task_id = response.json().get("id")
+            excel_row_index = index + 2
+
+            success = ms_client.update_excel_cell_online(excel_row_index, 32, new_task_id, sheet_name=sheet_name)
+            if current_excel_id:
+                id_map_excel_to_clickup[current_excel_id] = new_task_id
+
+            dep_raw = str(row.get("DEPENDENCIAS", "")).strip()
+            dependency_excel_ids = re.findall(r"\d+", dep_raw)
+
+            if dependency_excel_ids:
+                print(f"  🔗 Processing dependencies for Excel ID {current_excel_id}: {dependency_excel_ids}")
+                for dep_excel_id in dependency_excel_ids:
+                    blocking_clickup_id = id_map_excel_to_clickup.get(dep_excel_id)
+                    if blocking_clickup_id:
+                        clickup_api.create_dependency(
+                            blocked_task_id=new_task_id,
+                            blocking_task_id=blocking_clickup_id
+                        )
+                    else:
+                        deferred_dependencies.append({
+                            "blocked_task_id": new_task_id,
+                            "dep_excel_id": dep_excel_id,
+                        })
+
+            if success:
+                print(f"✅ ClickUp ID {new_task_id} saved to Excel row {excel_row_index} (Excel ID: {current_excel_id})")
+            else:
+                print(f"⚠️ Task created, but failed to write ClickUp ID {new_task_id} back to Excel row {excel_row_index}")
+        else:
+            error_msg = response.text if response else "No response returned"
+            print(f"❌ Failed to create task '{task_name}': {error_msg}")
+
+        if processed_count >= execution_limit:
+            print(f"\n🛑 Reached execution limit of {execution_limit} runs.")
+            break
+        time.sleep(1)
+
+    if deferred_dependencies:
+        print(f"\n🔄 Resolving {len(deferred_dependencies)} pending deferred dependencies...")
+        for item in deferred_dependencies:
+            blocked_id = item["blocked_task_id"]
+            dep_id = item["dep_excel_id"]
+            blocking_clickup_id = id_map_excel_to_clickup.get(dep_id)
+
+            if blocking_clickup_id:
+                clickup_api.create_dependency(
+                    blocked_task_id=blocked_id,
+                    blocking_task_id=blocking_clickup_id
+                )
+            else:
+                print(f"⚠️ Failed to link dependency: Excel ID {dep_id} does not have a mapped ClickUp ID.")
+
+    if processed_count > 0:
+        story_gen.print_metrics_summary()
+    else:
+        print("\nNo pending Excel tasks were found to process.")
+
+
+def run_upload_gcs(folder_choice: str, file_paths: List[str], bucket_name: str = "pm_clickup_data"):
+    """
+    Uploads local files to Google Cloud Storage bucket.
+    """
+    folder_mapping = {
+        "Codigo": "Codigo",
+        "Imagenes_Capturas": "Imagenes_Capturas",
+        "Transcripciones": "Transcripciones"
+    }
+    target_folder = folder_mapping.get(folder_choice, folder_choice)
+    gcs_helper = GoogleStorage(bucket_name=bucket_name)
+
+    print(f"\n📤 Starting upload of {len(file_paths)} file(s) to '{target_folder}' folder in GCS bucket '{bucket_name}'...")
+    gcs_helper.upload_to_bucket(folder_name=target_folder, files_to_upload=file_paths)
+
+
+def run_clean_gcs_bucket(bucket_name: str = "pm_clickup_data", exclude_folders: bool = True):
+    """
+    Deletes files inside Google Cloud Storage bucket.
+    """
+    gcs_helper = GoogleStorage(bucket_name=bucket_name)
+    gcs_helper.delete_files_in_bucket(exclude_folders=exclude_folders)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="ClickUp <-> BigQuery <-> Excel Online <-> Gemini CLI Toolkit")
+    subparsers = parser.add_subparsers(dest="command", help="Available subcommands")
+
     # Subcommand 1: diagnose
-    subparsers.add_parser("diagnose", help="Explores and diagnoses ClickUp API token access tree")
-    
+    subparsers.add_parser("diagnose", help="Explores ClickUp workspaces, spaces, folders, and lists to diagnose API access")
+
     # Subcommand 2: search-excel
-    search_parser = subparsers.add_parser("search-excel", help="Searches OneDrive for an Excel file by name and returns its drive_item_id")
-    search_parser.add_argument("--name", type=str, required=True, help="File name to search for (e.g. Plan_de_Trabajo)")
+    search_parser = subparsers.add_parser("search-excel", help="Searches OneDrive for matching .xlsx files and prints metadata")
+    search_parser.add_argument("--name", type=str, required=True, help="File name to search in OneDrive")
     search_parser.add_argument("--user-email", type=str, help="Microsoft 365 User Email owning the OneDrive file")
 
     # Subcommand 3: fetch-activities
-    fetch_parser = subparsers.add_parser("fetch-activities", help="Extracts activities from one or multiple lists (comma-separated)")
+    fetch_parser = subparsers.add_parser("fetch-activities", help="Extracts activities from ClickUp and prints structured summaries")
     fetch_parser.add_argument("--list-ids", type=str, help="ClickUp list IDs separated by comma (e.g., 901705208158,1600210000001089)")
     fetch_parser.add_argument("--sync-bq", action="store_true", help="Syncs activities directly into BigQuery")
     fetch_parser.add_argument("--delay", type=float, default=1.5, help="Pause in seconds between processing lists (default: 1.5s)")
@@ -473,9 +883,10 @@ def main():
     ds_parser.add_argument("--config-file", type=str, help="Path to JSON/TXT file containing list_id to drive_item_id mappings (default: list_config.json)")
 
     # Subcommand 6: sync-excel-to-clickup
-    e2c_parser = subparsers.add_parser("sync-excel-to-clickup", help="Reads Excel data and updates specific fields in ClickUp tickets (e.g. HORAS -> Duración estimada)")
+    e2c_parser = subparsers.add_parser("sync-excel-to-clickup", help="Reads Excel data and updates specific fields in ClickUp tickets (e.g. HORAS -> Duración estimada, INICIO ACT/FIN ACT -> Dates)")
     e2c_parser.add_argument("--list-ids", type=str, help="ClickUp list IDs separated by comma")
-    e2c_parser.add_argument("--update-duration", action="store_true", default=True, help="Updates ClickUp task time_estimate (Duración estimada) using Excel HORAS column")
+    e2c_parser.add_argument("--update-duration", action="store_true", help="Updates ClickUp task time_estimate (Duración estimada) using Excel HORAS column")
+    e2c_parser.add_argument("--update-dates", action="store_true", help="Updates ClickUp task start_date and due_date using Excel INICIO ACT and FIN ACT columns")
     e2c_parser.add_argument("--delay", type=float, default=1.5, help="Pause in seconds between processing lists (default: 1.5s)")
     e2c_parser.add_argument("--drive-item-id", type=str, help="OneDrive item ID of the Excel file")
     e2c_parser.add_argument("--user-email", type=str, help="Microsoft 365 User Email owning the OneDrive file")
@@ -490,6 +901,34 @@ def main():
     c2e_parser.add_argument("--user-email", type=str, help="Microsoft 365 User Email owning the OneDrive file")
     c2e_parser.add_argument("--sheet-name", type=str, default="Tareas", help="Worksheet name in Excel (default: Tareas)")
     c2e_parser.add_argument("--config-file", type=str, help="Path to JSON/TXT file containing list_id to drive_item_id mappings (default: list_config.json)")
+
+    # Subcommand 8: create-tasks-from-excel
+    c_parser = subparsers.add_parser("create-tasks-from-excel", help="Creates new ClickUp tasks from Excel rows using Gemini AI description generator and deferred dependencies")
+    c_parser.add_argument("--list-id", type=str, required=True, help="Target ClickUp List ID where tasks will be created")
+    c_parser.add_argument("--limit", type=int, default=3, help="Max number of unlinked Excel rows to process (default: 3)")
+    c_parser.add_argument("--drive-item-id", type=str, help="OneDrive item ID of the Excel file")
+    c_parser.add_argument("--user-email", type=str, help="Microsoft 365 User Email owning the OneDrive file")
+    c_parser.add_argument("--sheet-name", type=str, default="Tareas", help="Worksheet name in Excel (default: Tareas)")
+    c_parser.add_argument("--instruction-file", type=str, help="Custom path to system_instruction.txt file")
+
+    # Subcommand 9: update-tasks-from-excel
+    u_parser = subparsers.add_parser("update-tasks-from-excel", help="Updates existing ClickUp tasks where Excel column 'NEEDS UPDATE' is TRUE, using 'UPDATE PROMPT', current description, and media links")
+    u_parser.add_argument("--limit", type=int, default=5, help="Max number of tasks to update (default: 5)")
+    u_parser.add_argument("--drive-item-id", type=str, help="OneDrive item ID of the Excel file")
+    u_parser.add_argument("--user-email", type=str, help="Microsoft 365 User Email owning the OneDrive file")
+    u_parser.add_argument("--sheet-name", type=str, default="Tareas", help="Worksheet name in Excel (default: Tareas)")
+    u_parser.add_argument("--instruction-file", type=str, help="Custom path to update_task_instruction.txt file")
+
+    # Subcommand 10: upload-gcs
+    gcs_parser = subparsers.add_parser("upload-gcs", help="Uploads local files to Google Cloud Storage bucket for multimedia ticket context")
+    gcs_parser.add_argument("--folder", type=str, choices=["Codigo", "Imagenes_Capturas", "Transcripciones"], required=True, help="Destination folder in GCS bucket")
+    gcs_parser.add_argument("--files", type=str, nargs="+", required=True, help="List of local file paths to upload")
+    gcs_parser.add_argument("--bucket", type=str, default="pm_clickup_data", help="GCS Bucket name (default: pm_clickup_data)")
+
+    # Subcommand 10: clean-gcs-bucket
+    clean_gcs_parser = subparsers.add_parser("clean-gcs-bucket", help="Deletes files in a Google Cloud Storage bucket")
+    clean_gcs_parser.add_argument("--bucket", type=str, default="pm_clickup_data", help="GCS Bucket name (default: pm_clickup_data)")
+    clean_gcs_parser.add_argument("--include-folders", action="store_true", help="Also delete directory placeholder blobs")
 
     args = parser.parse_args()
     
@@ -527,9 +966,11 @@ def main():
     elif args.command == "sync-excel-to-clickup":
         config_file = getattr(args, "config_file", None)
         list_ids = parse_list_ids_arg(args.list_ids, config_file=config_file)
+        update_dur = args.update_duration or (not args.update_dates)
         run_sync_excel_to_clickup(
             list_ids=list_ids,
-            update_duration=args.update_duration,
+            update_duration=update_dur,
+            update_dates=args.update_dates,
             inter_list_delay=args.delay,
             drive_item_id=args.drive_item_id,
             user_email=args.user_email,
@@ -555,6 +996,34 @@ def main():
                     user_email=target_email,
                     sheet_name=target_sheet
                 )
+    elif args.command == "create-tasks-from-excel":
+        run_create_tasks_from_excel(
+            list_id=args.list_id,
+            execution_limit=args.limit,
+            drive_item_id=args.drive_item_id,
+            user_email=args.user_email,
+            sheet_name=args.sheet_name,
+            instruction_path=args.instruction_file
+        )
+    elif args.command == "update-tasks-from-excel":
+        run_update_tasks_from_excel(
+            execution_limit=args.limit,
+            drive_item_id=args.drive_item_id,
+            user_email=args.user_email,
+            sheet_name=args.sheet_name,
+            instruction_path=args.instruction_file
+        )
+    elif args.command == "upload-gcs":
+        run_upload_gcs(
+            folder_choice=args.folder,
+            file_paths=args.files,
+            bucket_name=args.bucket
+        )
+    elif args.command == "clean-gcs-bucket":
+        run_clean_gcs_bucket(
+            bucket_name=args.bucket,
+            exclude_folders=not args.include_folders
+        )
     else:
         parser.print_help()
 
