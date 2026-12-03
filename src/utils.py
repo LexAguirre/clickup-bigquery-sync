@@ -133,6 +133,57 @@ def calculate_status_progress(
     
     return progress_map.get(status_clean, 0.0)
 
+def parse_excel_date(date_val: Any) -> Optional[datetime]:
+    """
+    Parses an Excel date value into a python datetime object.
+    Handles datetime objects, Excel serial floats, and string formats.
+    """
+    if date_val is None or str(date_val).strip() == "" or str(date_val).strip().lower() == "nan":
+        return None
+    try:
+        if isinstance(date_val, datetime):
+            return date_val
+        elif isinstance(date_val, (int, float)):
+            return datetime(1899, 12, 30) + pd.Timedelta(days=date_val)
+        else:
+            val_str = str(date_val).strip()
+            for fmt in ("%Y-%m-%d", "%Y-%m-%d %H:%M:%S", "%d/%m/%Y", "%m/%d/%Y", "%Y/%m/%d"):
+                try:
+                    return datetime.strptime(val_str[:10], fmt)
+                except ValueError:
+                    continue
+            dt = pd.to_datetime(val_str, errors='coerce').to_pydatetime()
+            if not pd.isna(dt):
+                return dt
+    except Exception:
+        pass
+    return None
+
+def check_weekend_date(dt: Optional[datetime]) -> Optional[str]:
+    """
+    Checks if a datetime falls on a weekend (Saturday or Sunday).
+    Returns 'Saturday' or 'Sunday' string if it is a weekend, or None.
+    """
+    if not dt:
+        return None
+    day_idx = dt.weekday()  # Monday=0, Saturday=5, Sunday=6
+    if day_idx == 5:
+        return "Saturday"
+    elif day_idx == 6:
+        return "Sunday"
+    return None
+
+def excel_date_to_clickup_ms(date_val: Any) -> Optional[int]:
+    """
+    Converts Excel date values (datetime, string 'YYYY-MM-DD', 'DD/MM/YYYY', or Excel serial float)
+    into POSIX milliseconds timestamp for ClickUp API start_date or due_date.
+    Sets time to 04:00:00 UTC (or midnight local).
+    """
+    dt = parse_excel_date(date_val)
+    if dt is not None:
+        return int(dt.timestamp() * 1000)
+    return None
+
 def excel_hours_to_clickup_ms(hours_val: Any) -> Optional[int]:
     """
     Converts Excel HORAS (where integer = hours, and .25 = 15m, .50 = 30m, .75 = 45m)
