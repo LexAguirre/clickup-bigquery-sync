@@ -18,6 +18,15 @@ def load_list_mappings(config_path: Optional[str] = None, active_only: bool = Tr
     If active_only=True, filters out entries where is_active is explicitly False.
     """
     target_path = config_path or CONFIG_FILE_PATH
+    
+    # Resolve relative paths against workspace root if target_path does not exist as-is
+    if not os.path.isabs(target_path) and not os.path.exists(target_path):
+        # Try relative to src/.. directory
+        project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        alt_path = os.path.join(project_root, target_path)
+        if os.path.exists(alt_path):
+            target_path = alt_path
+
     if not os.path.exists(target_path):
         return []
     try:
