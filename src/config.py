@@ -32,7 +32,7 @@ def load_list_mappings(config_path: Optional[str] = None, active_only: bool = Tr
     return []
 
 # Fallback ClickUp List IDs from environment
-raw_list_ids = os.getenv("CLICKUP_LIST_IDS") or os.getenv("CLICKUP_LIST_ID")
+raw_list_ids = os.getenv("CLICKUP_LIST_IDS") or os.getenv("CLICKUP_LIST_ID") or ""
 CLICKUP_LIST_IDS: List[str] = [lid.strip() for lid in raw_list_ids.split(",") if lid.strip()]
 
 # Google Cloud BigQuery Configuration

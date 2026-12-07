@@ -199,7 +199,7 @@ def sync_clickup_to_excel(
 ):
     """
     Reads ClickUp tasks for list_id and updates corresponding Excel Online rows matched by CLICKUP ID.
-    Updates Status, Start Date, Due Date, Assignees, Duration (Hours), Tags, and % Avance.
+    Updates Status, Assignees, Duration (Hours), Tags, and % Avance (excludes dates).
     """
     if not raw_tasks:
         print(f"⚠️ No tasks found to update Excel for list {list_id}.")
@@ -260,14 +260,10 @@ def sync_clickup_to_excel(
         excel_status = map_clickup_status_to_excel(status_name)
         progress_val = calculate_status_progress(status_name)
 
-        start_date_ms = task.get("start_date")
-        due_date_ms = task.get("due_date")
         time_estimate_ms = task.get("time_estimate")
         assignees_list = task.get("assignees", [])
         tags_list = task.get("tags", [])
 
-        excel_start_str = format_timestamp_date_only(start_date_ms)
-        excel_due_str = format_timestamp_date_only(due_date_ms)
         horas_estimadas = clickup_ms_to_excel_hours(time_estimate_ms)
         
         assignees_names_str, assignees_emails_str = format_assignees(assignees_list)
@@ -278,11 +274,6 @@ def sync_clickup_to_excel(
         if progress_val is not None:
             ms_client.update_excel_cell(excel_row_index, 7, progress_val, sheet_name=sheet_name)
 
-        if excel_start_str:
-            ms_client.update_excel_cell(excel_row_index, 17, excel_start_str, sheet_name=sheet_name)
-        if excel_due_str:
-            ms_client.update_excel_cell(excel_row_index, 18, excel_due_str, sheet_name=sheet_name)
-            
         if horas_estimadas is not None:
             ms_client.update_excel_cell(excel_row_index, 20, horas_estimadas, sheet_name=sheet_name)
 
@@ -537,7 +528,8 @@ def run_update_tasks_from_excel(
     user_email: Optional[str] = None,
     sheet_name: str = "Tareas",
     instruction_path: Optional[str] = None,
-    model_name: Optional[str] = None
+    model_name: Optional[str] = None,
+    config_file: Optional[str] = None
 ):
     """
     Reads tasks from Excel Online filtered by 'NEEDS UPDATE' == TRUE, fetches current description from ClickUp,
@@ -553,7 +545,7 @@ def run_update_tasks_from_excel(
     
     # Fallback to list_config.json if drive_item_id or user_email are not provided
     if not drive_item_id or not user_email:
-        config_data = load_list_mappings()
+        config_data = load_list_mappings(config_file)
         if config_data:
             # Use active config or first config
             active_cfg = next((c for c in config_data if c.get("is_active")), config_data[0])
@@ -651,16 +643,20 @@ def run_update_tasks_from_excel(
             updated_count += 1
             print(f"✅ ClickUp Task ID '{clickup_id}' description successfully updated.")
             
-            # Optionally uncheck 'NEEDS UPDATE' cell in Excel Online (Col index for NEEDS UPDATE)
-            # Find 1-based column index of NEEDS UPDATE
+            # Uncheck 'NEEDS UPDATE' cell in Excel Online (Write False)
             needs_update_col_idx = list(df_raw.columns).index(needs_update_col) + 1
-            ms_client.update_excel_cell(excel_row_num, needs_update_col_idx, False, sheet_name=sheet_name)
+            cell_ok = ms_client.update_excel_cell(excel_row_num, needs_update_col_idx, False, sheet_name=sheet_name)
+            if cell_ok:
+                print(f"  └ 🟩 Excel Row {excel_row_num} '{needs_update_col}' status updated: TRUE ➡️ FALSE")
+            else:
+                print(f"  └ ⚠️ Could not update Excel Row {excel_row_num} '{needs_update_col}' cell.")
         else:
             print(f"❌ Failed to update description for ClickUp Task ID '{clickup_id}'.")
 
         if processed_count >= execution_limit:
             print(f"\n🛑 Reached execution limit of {execution_limit} update tasks.")
             break
+        time.sleep(1.5)
 
     if processed_count > 0:
         story_gen.print_metrics_summary()
@@ -671,28 +667,39 @@ def run_update_tasks_from_excel(
 
 
 def run_create_tasks_from_excel(
-    list_id: str,
+    list_id: Optional[str] = None,
     execution_limit: int = 3,
     drive_item_id: Optional[str] = None,
     user_email: Optional[str] = None,
     sheet_name: str = "Tareas",
     instruction_path: Optional[str] = None,
-    model_name: Optional[str] = None
+    model_name: Optional[str] = None,
+    config_file: Optional[str] = None
 ):
     """
     Reads tasks from Excel Online, uses Gemini AI to generate structured task descriptions,
     creates ClickUp tasks, writes ClickUp Task IDs back to Excel, and links dependencies.
     """
-    print(f"\n🚀 Starting integration process: Excel ➡️ ClickUp (Target List ID: {list_id})...")
-    # Fallback to list_config.json if drive_item_id or user_email are not provided
-    if not drive_item_id or not user_email:
-        config_data = load_list_mappings()
-        if config_data:
-            # Use active config or first config
+    # Fallback to list_config.json if list_id, drive_item_id or user_email are not provided
+    config_data = load_list_mappings(config_file)
+    active_cfg = None
+    if config_data:
+        if list_id:
+            active_cfg = next((c for c in config_data if str(c.get("list_id")) == str(list_id)), config_data[0])
+        else:
             active_cfg = next((c for c in config_data if c.get("is_active")), config_data[0])
-            drive_item_id = drive_item_id or active_cfg.get("drive_item_id")
-            user_email = user_email or active_cfg.get("user_email")
-            sheet_name = sheet_name or active_cfg.get("sheet_name", "Tareas")
+
+    if active_cfg:
+        list_id = list_id or active_cfg.get("list_id")
+        drive_item_id = drive_item_id or active_cfg.get("drive_item_id")
+        user_email = user_email or active_cfg.get("user_email")
+        sheet_name = sheet_name or active_cfg.get("sheet_name", "Tareas")
+
+    if not list_id:
+        print("❌ Error: No List ID provided and no active list mapping found in list_config.json.")
+        return
+
+    print(f"\n🚀 Starting integration process: Excel ➡️ ClickUp (Target List ID: {list_id})...")
 
     ms_client = MSGraphClient(user_email=user_email, drive_item_id=drive_item_id)
     clickup_api = ClickUpAPI()
@@ -854,9 +861,15 @@ def run_create_tasks_from_excel(
         print("\nNo pending Excel tasks were found to process.")
 
 
-def run_upload_gcs(folder_choice: str, file_paths: List[str], bucket_name: str = "pm_clickup_data"):
+def run_upload_gcs(
+    folder_choice: str,
+    file_paths: Optional[List[str]] = None,
+    dir_path: Optional[str] = None,
+    bucket_name: str = "pm_clickup_data"
+) -> List[str]:
     """
-    Uploads local files to Google Cloud Storage bucket.
+    Uploads local files or all files in a directory to a Google Cloud Storage bucket folder.
+    Returns and prints the resulting GCS URIs (comma-separated for easy copy-pasting).
     """
     folder_mapping = {
         "Codigo": "Codigo",
@@ -866,8 +879,38 @@ def run_upload_gcs(folder_choice: str, file_paths: List[str], bucket_name: str =
     target_folder = folder_mapping.get(folder_choice, folder_choice)
     gcs_helper = GoogleStorage(bucket_name=bucket_name)
 
-    print(f"\n📤 Starting upload of {len(file_paths)} file(s) to '{target_folder}' folder in GCS bucket '{bucket_name}'...")
-    gcs_helper.upload_to_bucket(folder_name=target_folder, files_to_upload=file_paths)
+    files_to_upload: List[str] = []
+
+    if dir_path:
+        if os.path.isdir(dir_path):
+            for entry in os.listdir(dir_path):
+                full_p = os.path.join(dir_path, entry)
+                if os.path.isfile(full_p) and not entry.startswith("."):
+                    files_to_upload.append(full_p)
+            print(f"📁 Scanned directory '{dir_path}': found {len(files_to_upload)} file(s).")
+        else:
+            print(f"❌ Directory not found: {dir_path}")
+            return []
+
+    if file_paths:
+        for f in file_paths:
+            if f not in files_to_upload:
+                files_to_upload.append(f)
+
+    if not files_to_upload:
+        print("⚠️ No files provided to upload.")
+        return []
+
+    print(f"\n📤 Starting upload of {len(files_to_upload)} file(s) to '{target_folder}' folder in GCS bucket '{bucket_name}'...")
+    uploaded_uris = gcs_helper.upload_to_bucket(folder_name=target_folder, files_to_upload=files_to_upload)
+
+    if uploaded_uris:
+        uris_csv = ", ".join(uploaded_uris)
+        print("\n" + "="*70)
+        print("📋 GCS URIs (ready to copy into Excel):")
+        print(uris_csv)
+        print("="*70 + "\n")
+    return uploaded_uris
 
 
 def run_clean_gcs_bucket(bucket_name: str = "pm_clickup_data", exclude_folders: bool = True):
@@ -928,7 +971,7 @@ def main():
     e2c_parser.add_argument("--config-file", type=str, help="Path to JSON/TXT file containing list_id to drive_item_id mappings (default: list_config.json)")
 
     # Subcommand 7: sync-clickup-to-excel
-    c2e_parser = subparsers.add_parser("sync-clickup-to-excel", help="Reads ClickUp tasks and updates status, dates, assignees, HORAS, TAGS, and %% AVANCE in Excel Online")
+    c2e_parser = subparsers.add_parser("sync-clickup-to-excel", help="Reads ClickUp tasks and updates status, assignees, HORAS, TAGS, and %% AVANCE in Excel Online")
     c2e_parser.add_argument("--list-ids", type=str, help="ClickUp list IDs separated by comma")
     c2e_parser.add_argument("--delay", type=float, default=1.5, help="Pause in seconds between processing lists (default: 1.5s)")
     c2e_parser.add_argument("--drive-item-id", type=str, help="OneDrive item ID of the Excel file")
@@ -938,13 +981,14 @@ def main():
 
     # Subcommand 8: create-tasks-from-excel
     c_parser = subparsers.add_parser("create-tasks-from-excel", help="Creates new ClickUp tasks from Excel rows using Gemini AI description generator and deferred dependencies")
-    c_parser.add_argument("--list-id", type=str, required=True, help="Target ClickUp List ID where tasks will be created")
+    c_parser.add_argument("--list-id", type=str, help="Target ClickUp List ID where tasks will be created (default: reads active item from list_config.json)")
     c_parser.add_argument("--limit", type=int, default=3, help="Max number of unlinked Excel rows to process (default: 3)")
     c_parser.add_argument("--drive-item-id", type=str, help="OneDrive item ID of the Excel file")
     c_parser.add_argument("--user-email", type=str, help="Microsoft 365 User Email owning the OneDrive file")
     c_parser.add_argument("--sheet-name", type=str, default="Tareas", help="Worksheet name in Excel (default: Tareas)")
     c_parser.add_argument("--instruction-file", type=str, help="Custom path to system_instruction.txt file")
     c_parser.add_argument("--model", type=str, help="Gemini model name (e.g. gemini-2.5-flash, gemini-1.5-flash)")
+    c_parser.add_argument("--config-file", type=str, help="Path to JSON/TXT file containing list_id to drive_item_id mappings (default: list_config.json)")
 
     # Subcommand 9: update-tasks-from-excel
     u_parser = subparsers.add_parser("update-tasks-from-excel", help="Updates existing ClickUp tasks where Excel column 'NEEDS UPDATE' is TRUE, using 'UPDATE PROMPT', current description, and media links")
@@ -954,11 +998,13 @@ def main():
     u_parser.add_argument("--sheet-name", type=str, default="Tareas", help="Worksheet name in Excel (default: Tareas)")
     u_parser.add_argument("--instruction-file", type=str, help="Custom path to update_task_instruction.txt file")
     u_parser.add_argument("--model", type=str, help="Gemini model name (e.g. gemini-2.5-flash, gemini-1.5-flash)")
+    u_parser.add_argument("--config-file", type=str, help="Path to JSON/TXT file containing list_id to drive_item_id mappings (default: list_config.json)")
 
     # Subcommand 10: upload-gcs
-    gcs_parser = subparsers.add_parser("upload-gcs", help="Uploads local files to Google Cloud Storage bucket for multimedia ticket context")
+    gcs_parser = subparsers.add_parser("upload-gcs", help="Uploads local files or an entire folder to Google Cloud Storage bucket for multimedia ticket context")
     gcs_parser.add_argument("--folder", type=str, choices=["Codigo", "Imagenes_Capturas", "Transcripciones"], required=True, help="Destination folder in GCS bucket")
-    gcs_parser.add_argument("--files", type=str, nargs="+", required=True, help="List of local file paths to upload")
+    gcs_parser.add_argument("--files", type=str, nargs="*", help="List of local file paths to upload")
+    gcs_parser.add_argument("--dir", type=str, help="Directory path to scan and upload all files from")
     gcs_parser.add_argument("--bucket", type=str, default="pm_clickup_data", help="GCS Bucket name (default: pm_clickup_data)")
 
     # Subcommand 10: clean-gcs-bucket
@@ -1033,6 +1079,7 @@ def main():
                     sheet_name=target_sheet
                 )
     elif args.command == "create-tasks-from-excel":
+        config_file = getattr(args, "config_file", None)
         run_create_tasks_from_excel(
             list_id=args.list_id,
             execution_limit=args.limit,
@@ -1040,21 +1087,25 @@ def main():
             user_email=args.user_email,
             sheet_name=args.sheet_name,
             instruction_path=args.instruction_file,
-            model_name=args.model
+            model_name=args.model,
+            config_file=config_file
         )
     elif args.command == "update-tasks-from-excel":
+        config_file = getattr(args, "config_file", None)
         run_update_tasks_from_excel(
             execution_limit=args.limit,
             drive_item_id=args.drive_item_id,
             user_email=args.user_email,
             sheet_name=args.sheet_name,
             instruction_path=args.instruction_file,
-            model_name=args.model
+            model_name=args.model,
+            config_file=config_file
         )
     elif args.command == "upload-gcs":
         run_upload_gcs(
             folder_choice=args.folder,
             file_paths=args.files,
+            dir_path=args.dir,
             bucket_name=args.bucket
         )
     elif args.command == "clean-gcs-bucket":

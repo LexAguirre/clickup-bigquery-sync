@@ -83,14 +83,39 @@ class GeminiStoryGenerator:
         )
         print("🧠 New chat session initialized with system instruction and conversational memory.")
 
-    def send_chat_message(self, content: Any) -> Any:
-        """Sends a message to the active chat session and tracks usage."""
+    def send_chat_message(self, content: Any, max_retries: int = 5, initial_backoff: float = 2.0) -> Any:
+        """
+        Sends a message to the active chat session with exponential backoff retry for HTTP 429 Rate Limits / Quotas.
+        """
+        import time
+        from google.genai.errors import APIError
+
         if self.chat_session is None:
             self.start_chat()
 
-        response = self.chat_session.send_message(content)
-        self._record_usage(getattr(response, "usage_metadata", None))
-        return response
+        backoff = initial_backoff
+        for attempt in range(1, max_retries + 1):
+            try:
+                response = self.chat_session.send_message(content)
+                self._record_usage(getattr(response, "usage_metadata", None))
+                return response
+            except APIError as e:
+                status_code = getattr(e, "code", None) or getattr(e, "status_code", None)
+                msg = str(e)
+                if (status_code == 429 or "RESOURCE_EXHAUSTED" in msg or "429" in msg) and attempt < max_retries:
+                    print(f"  ⚠️ Rate limit / quota reached (429 RESOURCE_EXHAUSTED). Retrying in {backoff:.1f}s (Attempt {attempt}/{max_retries})...")
+                    time.sleep(backoff)
+                    backoff *= 2.0
+                else:
+                    raise e
+            except Exception as e:
+                msg = str(e)
+                if ("RESOURCE_EXHAUSTED" in msg or "429" in msg) and attempt < max_retries:
+                    print(f"  ⚠️ Rate limit / quota reached (429 RESOURCE_EXHAUSTED). Retrying in {backoff:.1f}s (Attempt {attempt}/{max_retries})...")
+                    time.sleep(backoff)
+                    backoff *= 2.0
+                else:
+                    raise e
 
     def _record_usage(self, usage_metadata: Any):
         if not usage_metadata:
