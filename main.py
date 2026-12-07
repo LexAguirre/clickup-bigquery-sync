@@ -207,12 +207,22 @@ def sync_clickup_to_excel(
 
     print(f"\n--- Syncing ClickUp Tasks -> Excel Online (List ID: {list_id}) ---")
     try:
+        # Fallback to list_config.json if drive_item_id or user_email are not provided
+        if not drive_item_id or not user_email:
+            config_data = load_list_mappings()
+            if config_data:
+                # Use active config or first config
+                active_cfg = next((c for c in config_data if c.get("is_active")), config_data[0])
+                drive_item_id = drive_item_id or active_cfg.get("drive_item_id")
+                user_email = user_email or active_cfg.get("user_email")
+                sheet_name = sheet_name or active_cfg.get("sheet_name", "Tareas")
+
         ms_client = MSGraphClient(user_email=user_email, drive_item_id=drive_item_id)
     except Exception as e:
         print(f"❌ Failed to initialize MS Graph client: {e}")
         return
 
-    excel_df = ms_client.get_excel_data(sheet_name=sheet_name)
+    excel_df = ms_client.download_excel_dataframe(sheet_name=sheet_name)
     if excel_df.empty:
         print(f"⚠️ Excel worksheet '{sheet_name}' is empty or could not be loaded.")
         return
@@ -263,26 +273,26 @@ def sync_clickup_to_excel(
         assignees_names_str, assignees_emails_str = format_assignees(assignees_list)
         tags_str = format_tags(tags_list)
 
-        ms_client.update_excel_cell_online(excel_row_index, 6, excel_status, sheet_name=sheet_name)
+        ms_client.update_excel_cell(excel_row_index, 6, excel_status, sheet_name=sheet_name)
         
         if progress_val is not None:
-            ms_client.update_excel_cell_online(excel_row_index, 7, progress_val, sheet_name=sheet_name)
+            ms_client.update_excel_cell(excel_row_index, 7, progress_val, sheet_name=sheet_name)
 
         if excel_start_str:
-            ms_client.update_excel_cell_online(excel_row_index, 17, excel_start_str, sheet_name=sheet_name)
+            ms_client.update_excel_cell(excel_row_index, 17, excel_start_str, sheet_name=sheet_name)
         if excel_due_str:
-            ms_client.update_excel_cell_online(excel_row_index, 18, excel_due_str, sheet_name=sheet_name)
+            ms_client.update_excel_cell(excel_row_index, 18, excel_due_str, sheet_name=sheet_name)
             
         if horas_estimadas is not None:
-            ms_client.update_excel_cell_online(excel_row_index, 20, horas_estimadas, sheet_name=sheet_name)
+            ms_client.update_excel_cell(excel_row_index, 20, horas_estimadas, sheet_name=sheet_name)
 
         if assignees_names_str:
-            ms_client.update_excel_cell_online(excel_row_index, 24, assignees_names_str, sheet_name=sheet_name)
+            ms_client.update_excel_cell(excel_row_index, 24, assignees_names_str, sheet_name=sheet_name)
         if assignees_emails_str:
-            ms_client.update_excel_cell_online(excel_row_index, 25, assignees_emails_str, sheet_name=sheet_name)
+            ms_client.update_excel_cell(excel_row_index, 25, assignees_emails_str, sheet_name=sheet_name)
 
         if tags_str:
-            ms_client.update_excel_cell_online(excel_row_index, 31, tags_str, sheet_name=sheet_name)
+            ms_client.update_excel_cell(excel_row_index, 31, tags_str, sheet_name=sheet_name)
 
         updated_count += 1
         print(f"   ✅ Updated Excel row {excel_row_index} for Task '{task.get('name')}' ({tid}) [Status: '{excel_status}', Progress: {progress_val}%, Assignee: '{assignees_names_str}', Tags: '{tags_str}']")
@@ -321,7 +331,7 @@ def run_sync_excel_to_clickup(
 
         try:
             ms_client = MSGraphClient(user_email=target_email, drive_item_id=target_drive_id)
-            excel_df = ms_client.get_excel_data(sheet_name=target_sheet)
+            excel_df = ms_client.download_excel_dataframe(sheet_name=target_sheet)
         except Exception as e:
             print(f"❌ Failed to load Excel Online for list {list_id}: {e}")
             continue
@@ -526,7 +536,8 @@ def run_update_tasks_from_excel(
     drive_item_id: Optional[str] = None,
     user_email: Optional[str] = None,
     sheet_name: str = "Tareas",
-    instruction_path: Optional[str] = None
+    instruction_path: Optional[str] = None,
+    model_name: Optional[str] = None
 ):
     """
     Reads tasks from Excel Online filtered by 'NEEDS UPDATE' == TRUE, fetches current description from ClickUp,
@@ -540,12 +551,22 @@ def run_update_tasks_from_excel(
         "update_task_instruction.txt"
     )
     
+    # Fallback to list_config.json if drive_item_id or user_email are not provided
+    if not drive_item_id or not user_email:
+        config_data = load_list_mappings()
+        if config_data:
+            # Use active config or first config
+            active_cfg = next((c for c in config_data if c.get("is_active")), config_data[0])
+            drive_item_id = drive_item_id or active_cfg.get("drive_item_id")
+            user_email = user_email or active_cfg.get("user_email")
+            sheet_name = sheet_name or active_cfg.get("sheet_name", "Tareas")
+
     ms_client = MSGraphClient(user_email=user_email, drive_item_id=drive_item_id)
     clickup_api = ClickUpAPI()
-    story_gen = GeminiStoryGenerator(instruction_path=update_inst_path)
+    story_gen = GeminiStoryGenerator(instruction_path=update_inst_path, model=model_name)
     story_gen.start_chat()
 
-    df_raw = ms_client.get_excel_data(sheet_name=sheet_name)
+    df_raw = ms_client.download_excel_dataframe(sheet_name=sheet_name)
     if df_raw.empty:
         print(f"⚠️ Excel sheet '{sheet_name}' is empty.")
         return
@@ -633,7 +654,7 @@ def run_update_tasks_from_excel(
             # Optionally uncheck 'NEEDS UPDATE' cell in Excel Online (Col index for NEEDS UPDATE)
             # Find 1-based column index of NEEDS UPDATE
             needs_update_col_idx = list(df_raw.columns).index(needs_update_col) + 1
-            ms_client.update_excel_cell_online(excel_row_num, needs_update_col_idx, False, sheet_name=sheet_name)
+            ms_client.update_excel_cell(excel_row_num, needs_update_col_idx, False, sheet_name=sheet_name)
         else:
             print(f"❌ Failed to update description for ClickUp Task ID '{clickup_id}'.")
 
@@ -643,6 +664,7 @@ def run_update_tasks_from_excel(
 
     if processed_count > 0:
         story_gen.print_metrics_summary()
+        story_gen.log_metrics_to_bigquery(process_name="update-tasks-from-excel")
         print(f"✨ Successfully updated {updated_count}/{processed_count} tasks in ClickUp.")
     else:
         print("\nNo rows with 'NEEDS UPDATE' = TRUE and valid 'CLICKUP ID' were found.")
@@ -654,20 +676,31 @@ def run_create_tasks_from_excel(
     drive_item_id: Optional[str] = None,
     user_email: Optional[str] = None,
     sheet_name: str = "Tareas",
-    instruction_path: Optional[str] = None
+    instruction_path: Optional[str] = None,
+    model_name: Optional[str] = None
 ):
     """
     Reads tasks from Excel Online, uses Gemini AI to generate structured task descriptions,
     creates ClickUp tasks, writes ClickUp Task IDs back to Excel, and links dependencies.
     """
     print(f"\n🚀 Starting integration process: Excel ➡️ ClickUp (Target List ID: {list_id})...")
+    # Fallback to list_config.json if drive_item_id or user_email are not provided
+    if not drive_item_id or not user_email:
+        config_data = load_list_mappings()
+        if config_data:
+            # Use active config or first config
+            active_cfg = next((c for c in config_data if c.get("is_active")), config_data[0])
+            drive_item_id = drive_item_id or active_cfg.get("drive_item_id")
+            user_email = user_email or active_cfg.get("user_email")
+            sheet_name = sheet_name or active_cfg.get("sheet_name", "Tareas")
+
     ms_client = MSGraphClient(user_email=user_email, drive_item_id=drive_item_id)
     clickup_api = ClickUpAPI()
-    story_gen = GeminiStoryGenerator(instruction_path=instruction_path)
+    story_gen = GeminiStoryGenerator(instruction_path=instruction_path, model=model_name)
 
     story_gen.start_chat()
 
-    df_raw = ms_client.get_excel_data(sheet_name=sheet_name)
+    df_raw = ms_client.download_excel_dataframe(sheet_name=sheet_name)
     if df_raw.empty:
         print(f"⚠️ Excel sheet '{sheet_name}' is empty.")
         return
@@ -764,7 +797,7 @@ def run_create_tasks_from_excel(
             new_task_id = response.json().get("id")
             excel_row_index = index + 2
 
-            success = ms_client.update_excel_cell_online(excel_row_index, 32, new_task_id, sheet_name=sheet_name)
+            success = ms_client.update_excel_cell(excel_row_index, 32, new_task_id, sheet_name=sheet_name)
             if current_excel_id:
                 id_map_excel_to_clickup[current_excel_id] = new_task_id
 
@@ -816,6 +849,7 @@ def run_create_tasks_from_excel(
 
     if processed_count > 0:
         story_gen.print_metrics_summary()
+        story_gen.log_metrics_to_bigquery(process_name="create-tasks-from-excel")
     else:
         print("\nNo pending Excel tasks were found to process.")
 
@@ -910,6 +944,7 @@ def main():
     c_parser.add_argument("--user-email", type=str, help="Microsoft 365 User Email owning the OneDrive file")
     c_parser.add_argument("--sheet-name", type=str, default="Tareas", help="Worksheet name in Excel (default: Tareas)")
     c_parser.add_argument("--instruction-file", type=str, help="Custom path to system_instruction.txt file")
+    c_parser.add_argument("--model", type=str, help="Gemini model name (e.g. gemini-2.5-flash, gemini-1.5-flash)")
 
     # Subcommand 9: update-tasks-from-excel
     u_parser = subparsers.add_parser("update-tasks-from-excel", help="Updates existing ClickUp tasks where Excel column 'NEEDS UPDATE' is TRUE, using 'UPDATE PROMPT', current description, and media links")
@@ -918,6 +953,7 @@ def main():
     u_parser.add_argument("--user-email", type=str, help="Microsoft 365 User Email owning the OneDrive file")
     u_parser.add_argument("--sheet-name", type=str, default="Tareas", help="Worksheet name in Excel (default: Tareas)")
     u_parser.add_argument("--instruction-file", type=str, help="Custom path to update_task_instruction.txt file")
+    u_parser.add_argument("--model", type=str, help="Gemini model name (e.g. gemini-2.5-flash, gemini-1.5-flash)")
 
     # Subcommand 10: upload-gcs
     gcs_parser = subparsers.add_parser("upload-gcs", help="Uploads local files to Google Cloud Storage bucket for multimedia ticket context")
@@ -1003,7 +1039,8 @@ def main():
             drive_item_id=args.drive_item_id,
             user_email=args.user_email,
             sheet_name=args.sheet_name,
-            instruction_path=args.instruction_file
+            instruction_path=args.instruction_file,
+            model_name=args.model
         )
     elif args.command == "update-tasks-from-excel":
         run_update_tasks_from_excel(
@@ -1011,7 +1048,8 @@ def main():
             drive_item_id=args.drive_item_id,
             user_email=args.user_email,
             sheet_name=args.sheet_name,
-            instruction_path=args.instruction_file
+            instruction_path=args.instruction_file,
+            model_name=args.model
         )
     elif args.command == "upload-gcs":
         run_upload_gcs(

@@ -5,7 +5,7 @@ import pandas as pd
 from google import genai
 from google.genai import types
 
-from src.config import GCP_PROJECT_ID, DATASTORE_LOCATION
+from src.config import GCP_PROJECT_ID, DATASTORE_LOCATION, GEMINI_MODEL, GEMINI_LOCATION, get_gemini_model_pricing
 
 DEFAULT_INSTRUCTION_FILE = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -40,18 +40,19 @@ class GeminiStoryGenerator:
     def __init__(
         self,
         project_id: Optional[str] = GCP_PROJECT_ID,
-        location_id: str = "us-central1",
-        model: str = "gemini-3.5-flash-lite",
+        location_id: Optional[str] = None,
+        model: Optional[str] = None,
         instruction_path: Optional[str] = None
     ):
         self.project_id = project_id or "ia-test-494620"
-        self.location_id = location_id or "us-central1"
-        self.model = model
+        self.location_id = location_id or GEMINI_LOCATION
+        self.model = model or GEMINI_MODEL
         self.instruction_path = instruction_path
 
-        # Pricing per 1,000,000 tokens (USD)
-        self.input_cost_per_m = 0.30
-        self.output_cost_per_m = 2.50
+        # Dynamic pricing rates per 1,000,000 tokens (USD) based on model name
+        pricing = get_gemini_model_pricing(self.model)
+        self.input_cost_per_m = pricing["input"]
+        self.output_cost_per_m = pricing["output"]
 
         # Initialize Google GenAI Enterprise Client
         self.client = genai.Client(
@@ -180,3 +181,30 @@ class GeminiStoryGenerator:
         print(f"Candidate Cost:    ${total_candidate_cost:.6f}")
         print(f"Total Cost:        ${total_cost:.6f}")
         print("="*50 + "\n")
+
+    def log_metrics_to_bigquery(self, process_name: str):
+        """Persists process execution usage metrics directly into BigQuery."""
+        call_count = len(self.call_history)
+        if call_count == 0:
+            return
+
+        total_prompt_cost = (self.total_prompt_tokens / 1_000_000) * self.input_cost_per_m
+        total_candidate_cost = (self.total_candidate_tokens / 1_000_000) * self.output_cost_per_m
+        total_cost = total_prompt_cost + total_candidate_cost
+
+        try:
+            from src.bigquery_client import BigQuerySyncManager
+            bq_sync = BigQuerySyncManager()
+            bq_sync.log_process_usage(
+                process_name=process_name,
+                model_name=self.model,
+                amount_of_calls=call_count,
+                context_tokens=self.total_prompt_tokens,
+                output_tokens=self.total_candidate_tokens,
+                total_tokens=self.total_tokens,
+                context_cost=total_prompt_cost,
+                output_cost=total_candidate_cost,
+                total_cost=total_cost
+            )
+        except Exception as e:
+            print(f"⚠️ Failed to log usage metrics to BigQuery: {e}")
