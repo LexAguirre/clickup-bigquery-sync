@@ -12,6 +12,15 @@ CLICKUP_TOKEN: Optional[str] = os.getenv("CLICKUP_TOKEN")
 # Configuration file path (JSON or TXT containing JSON)
 CONFIG_FILE_PATH: str = os.getenv("CONFIG_FILE_PATH", "list_config.json")
 
+def is_truthy(val: Any) -> bool:
+    """Helper to evaluate boolean / string truthiness (True, 'true', '1', 'yes')."""
+    if val is None:
+        return True
+    if isinstance(val, bool):
+        return val
+    val_str = str(val).strip().lower()
+    return val_str not in ["false", "0", "no", "none", "null", ""]
+
 def load_list_mappings(config_path: Optional[str] = None, active_only: bool = True) -> List[Dict[str, Any]]:
     """
     Loads list and drive item mappings from a JSON file (or txt containing JSON array).
@@ -34,7 +43,7 @@ def load_list_mappings(config_path: Optional[str] = None, active_only: bool = Tr
             data = json.load(f)
             if isinstance(data, list):
                 if active_only:
-                    return [item for item in data if item.get("is_active", True) is True]
+                    return [item for item in data if is_truthy(item.get("is_active"))]
                 return data
     except Exception as e:
         print(f"⚠️ Warning: Could not parse config file '{target_path}': {e}")
