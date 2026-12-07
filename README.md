@@ -15,7 +15,7 @@ A Python integration toolkit for automated synchronization and workflow automati
    - Atomic UPSERT operations via BigQuery `MERGE` statements utilizing temporary staging tables.
 
 3. **Bidirectional Excel Online (OneDrive) Sync:**
-   - **ClickUp ➔ Excel:** Updates task status, `% AVANCE` (progress), dates (`INICIO ACT`, `FIN ACT`), assignees (`RESPONSABLE`, `CORREO RESPONSABLE`), time estimate (`HORAS`), and tags (`TAGS`).
+   - **ClickUp ➔ Excel:** Updates task status, `% AVANCE` (progress), assignees (`RESPONSABLE`, `CORREO RESPONSABLE`), time estimate (`HORAS`), and tags (`TAGS`).
    - **Excel ➔ ClickUp:** Updates time estimates (`HORAS`) and/or start & due dates in ClickUp with automated weekend warnings.
 
 4. **Intelligent Story Generation & Updates with Gemini AI:**
@@ -86,7 +86,7 @@ Below is the summary of all available CLI subcommands in `main.py`:
 | `sync-dataframe` | Extracts activities, generates DataFrames, and performs UPSERT into Google BigQuery (optionally updates Excel). |
 | `sync-datastore` | Triggers BigQuery sync and connects tables to Vertex AI Search / Gemini Enterprise Data Stores. |
 | `sync-excel-to-clickup` | Reads Excel data and updates time estimates (`HORAS`) and/or dates (`INICIO ACT`/`FIN ACT`) in ClickUp. |
-| `sync-clickup-to-excel` | Reads ClickUp tasks and updates status, dates, assignees, time estimates, tags, and progress (`% AVANCE`) in Excel. |
+| `sync-clickup-to-excel` | Reads ClickUp tasks and updates status, assignees, time estimates, tags, and progress (`% AVANCE`) in Excel. |
 | `create-tasks-from-excel` | Generates new user stories in ClickUp via Gemini AI from unlinked Excel rows, links dependencies, and records `CLICKUP ID`. |
 | `update-tasks-from-excel` | Updates existing ClickUp task descriptions for rows marked with `NEEDS UPDATE` = `TRUE`. |
 | `upload-gcs` | Uploads local files with sanitized names to Google Cloud Storage (`pm_clickup_data`). |
