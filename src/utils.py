@@ -29,6 +29,16 @@ STATUS_MAP_INVERSE = {
     "complete": "COMPLETADO"
 }
 
+def col_index_to_letter(col_idx: int) -> str:
+    """
+    Converts 1-based column index to Excel column letter(s) (e.g. 1 -> 'A', 26 -> 'Z', 27 -> 'AA', 33 -> 'AG').
+    """
+    result = ""
+    while col_idx > 0:
+        col_idx, remainder = divmod(col_idx - 1, 26)
+        result = chr(65 + remainder) + result
+    return result
+
 def clickup_ms_to_excel_hours(ms_val: Any) -> Optional[float]:
     """
     Converts ClickUp time_estimate in milliseconds to Excel HORAS (where 15m = .25, 30m = .50, 45m = .75).

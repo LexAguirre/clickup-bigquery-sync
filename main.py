@@ -22,6 +22,7 @@ from src.utils import (
     calculate_status_progress,
     check_weekend_date,
     clickup_ms_to_excel_hours,
+    col_index_to_letter,
     excel_date_to_clickup_ms,
     excel_hours_to_clickup_ms,
     format_assignees,
@@ -650,11 +651,12 @@ def run_update_tasks_from_excel(
             
             # Uncheck 'NEEDS UPDATE' cell in Excel Online (Write False)
             needs_update_col_idx = list(df_raw.columns).index(needs_update_col) + 1
-            cell_ok = ms_client.update_excel_cell(excel_row_num, needs_update_col_idx, False, sheet_name=sheet_name)
+            col_letter = col_index_to_letter(needs_update_col_idx)
+            cell_ok = ms_client.update_excel_cell(excel_row_num, col_letter, False, sheet_name=sheet_name)
             if cell_ok:
-                print(f"  └ 🟩 Excel Row {excel_row_num} '{needs_update_col}' status updated: TRUE ➡️ FALSE")
+                print(f"  └ 🟩 Excel Row {excel_row_num} '{needs_update_col}' (Col {col_letter}) status updated: TRUE ➡️ FALSE")
             else:
-                print(f"  └ ⚠️ Could not update Excel Row {excel_row_num} '{needs_update_col}' cell.")
+                print(f"  └ ⚠️ Could not update Excel Row {excel_row_num} '{needs_update_col}' (Col {col_letter}) cell.")
         else:
             print(f"❌ Failed to update description for ClickUp Task ID '{clickup_id}'.")
 
@@ -809,7 +811,7 @@ def run_create_tasks_from_excel(
             new_task_id = response.json().get("id")
             excel_row_index = index + 2
 
-            success = ms_client.update_excel_cell(excel_row_index, 32, new_task_id, sheet_name=sheet_name)
+            success = ms_client.update_excel_cell(excel_row_index, "AF", new_task_id, sheet_name=sheet_name)
             if current_excel_id:
                 id_map_excel_to_clickup[current_excel_id] = new_task_id
 
