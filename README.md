@@ -43,7 +43,11 @@ CLICKUP_LIST_IDS=1600210000001089,901705208158
 # Google Cloud Configuration
 GCP_PROJECT_ID=your_gcp_project_id
 BIGQUERY_DATASET_ID=your_dataset_id
-DATASTORE_LOCATION=global
+
+# Gemini AI Model Configuration
+GEMINI_MODEL=gemini-3.5-flash-lite
+
+# Gemini Enterprise / Vertex AI Search Datastore Configuration
 DATASTORE_ID=your_datastore_id
 
 # Microsoft Graph API / OneDrive Excel Configuration
