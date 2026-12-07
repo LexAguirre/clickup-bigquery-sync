@@ -545,7 +545,7 @@ def run_update_tasks_from_excel(
     
     # Fallback to list_config.json if drive_item_id or user_email are not provided
     if not drive_item_id or not user_email:
-        config_data = load_list_mappings(config_file)
+        config_data = load_list_mappings(config_file, active_only=False)
         if config_data:
             # Use active config or first config
             active_cfg = next((c for c in config_data if c.get("is_active")), config_data[0])
@@ -681,7 +681,7 @@ def run_create_tasks_from_excel(
     creates ClickUp tasks, writes ClickUp Task IDs back to Excel, and links dependencies.
     """
     # Fallback to list_config.json if list_id, drive_item_id or user_email are not provided
-    config_data = load_list_mappings(config_file)
+    config_data = load_list_mappings(config_file, active_only=False)
     active_cfg = None
     if config_data:
         if list_id:
