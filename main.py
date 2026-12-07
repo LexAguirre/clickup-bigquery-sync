@@ -390,8 +390,8 @@ def run_sync_excel_to_clickup(
                 start_val = row.get(inicio_act_col) if inicio_act_col else None
                 due_val = row.get(fin_act_col) if fin_act_col else None
 
-                start_ms = parse_excel_date(start_val)
-                due_ms = parse_excel_date(due_val)
+                start_ms = excel_date_to_clickup_ms(start_val)
+                due_ms = excel_date_to_clickup_ms(due_val)
 
                 if start_val is not None:
                     check_weekend_date(start_val, f"Fila {excel_row_num} (INICIO ACT - {start_val})")

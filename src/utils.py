@@ -169,19 +169,24 @@ def parse_excel_date(date_val: Any) -> Optional[datetime]:
         pass
     return None
 
-def check_weekend_date(dt: Optional[datetime]) -> Optional[str]:
+def check_weekend_date(date_val: Any, label: str = "Fecha") -> Optional[str]:
     """
-    Checks if a datetime falls on a weekend (Saturday or Sunday).
-    Returns 'Saturday' or 'Sunday' string if it is a weekend, or None.
+    Checks if a date value or datetime falls on a weekend (Saturday or Sunday).
+    Prints a warning message if it is a weekend and returns 'Saturday' or 'Sunday' string, or None.
     """
+    dt = parse_excel_date(date_val) if not isinstance(date_val, datetime) else date_val
     if not dt:
         return None
     day_idx = dt.weekday()  # Monday=0, Saturday=5, Sunday=6
+    weekend_day = None
     if day_idx == 5:
-        return "Saturday"
+        weekend_day = "Sábado"
     elif day_idx == 6:
-        return "Sunday"
-    return None
+        weekend_day = "Domingo"
+
+    if weekend_day:
+        print(f"   ⚠️ ADVERTENCIA: {label} cae en fin de semana ({weekend_day}: {dt.strftime('%Y-%m-%d')}).")
+    return weekend_day
 
 def excel_date_to_clickup_ms(date_val: Any) -> Optional[int]:
     """
