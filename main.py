@@ -58,9 +58,8 @@ STATUS_MAP = {
 def get_config_mappings(config_file: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
     """
     Returns a dictionary mapping list_id -> config dict from JSON/TXT file.
-    Only returns active items (is_active != False).
     """
-    mappings = load_list_mappings(config_file, active_only=True)
+    mappings = load_list_mappings(config_file, active_only=False)
     result = {}
     for item in mappings:
         lid = str(item.get("list_id", "")).strip()
@@ -72,15 +71,21 @@ def get_config_mappings(config_file: Optional[str] = None) -> Dict[str, Dict[str
 def parse_list_ids_arg(arg_value: Optional[str], config_file: Optional[str] = None) -> List[str]:
     """
     Parses list IDs from command line argument (comma-separated or single),
-    or reads active ones from the JSON configuration file, or falls back to environment CLICKUP_LIST_IDS.
+    or reads active ones (or all) from the JSON configuration file, or falls back to environment CLICKUP_LIST_IDS.
     """
     if arg_value:
         return [lid.strip() for lid in arg_value.split(",") if lid.strip()]
     
-    cfg_map = get_config_mappings(config_file)
-    if cfg_map:
-        return list(cfg_map.keys())
-        
+    # First try loading active mappings
+    active_mappings = load_list_mappings(config_file, active_only=True)
+    if active_mappings:
+        return [str(m.get("list_id", "")).strip() for m in active_mappings if m.get("list_id")]
+
+    # If no active mappings exist, fall back to all mappings
+    all_mappings = load_list_mappings(config_file, active_only=False)
+    if all_mappings:
+        return [str(m.get("list_id", "")).strip() for m in all_mappings if m.get("list_id")]
+
     return CLICKUP_LIST_IDS
 
 
