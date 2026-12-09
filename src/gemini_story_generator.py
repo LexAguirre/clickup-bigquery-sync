@@ -159,6 +159,9 @@ class GeminiStoryGenerator:
         }
 
         for uri in links:
+            if not (uri.startswith("gs://") or uri.startswith("http://") or uri.startswith("https://")):
+                continue
+
             mime_type = None
             for ext, m_type in manual_mapping.items():
                 if uri.lower().endswith(ext):
@@ -167,8 +170,8 @@ class GeminiStoryGenerator:
 
             if not mime_type:
                 mime_type, _ = mimetypes.guess_type(uri)
-            if not mime_type:
-                mime_type = "application/octet-stream"
+            if not mime_type or mime_type == "application/octet-stream":
+                mime_type = "text/plain"
 
             part = types.Part.from_uri(file_uri=uri, mime_type=mime_type)
             parts.append(part)

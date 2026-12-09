@@ -129,6 +129,93 @@ def parse_priority_val(row: pd.Series) -> Optional[int]:
     return None
 
 
+def run_create_list(
+    name: str,
+    folder_id: Optional[str] = None,
+    space_id: Optional[str] = None,
+    content: Optional[str] = None,
+    save_to_config: bool = False,
+    drive_item_id: Optional[str] = None,
+    user_email: Optional[str] = None,
+    excel_file_name: Optional[str] = None,
+    sheet_name: str = "Tareas",
+    config_file: Optional[str] = None
+):
+    """
+    Creates a new List in ClickUp within a specified Folder (folder_id) or Space (space_id).
+    Optionally appends the new list entry to list_config.json.
+    """
+    print(f"\n--- Mode: Create New ClickUp List ('{name}') ---")
+    clickup_client = ClickUpAPI()
+
+    if not folder_id and not space_id:
+        print("❌ Error: You must specify either --folder-id or --space-id to define the location of the list.")
+        return None
+
+    location_desc = f"Folder ID '{folder_id}'" if folder_id else f"Space ID '{space_id}'"
+    print(f"📌 Location: {location_desc}")
+    print(f"📝 List Name: '{name}'")
+
+    res = clickup_client.create_list(
+        name=name,
+        folder_id=folder_id,
+        space_id=space_id,
+        content=content
+    )
+
+    if res and "id" in res:
+        new_list_id = res.get("id")
+        list_name = res.get("name", name)
+        print(f"\n✅ Successfully created ClickUp List!")
+        print(f"   • List Name: {list_name}")
+        print(f"   • List ID:   {new_list_id}")
+
+        if save_to_config:
+            target_cfg_path = config_file or "list_config.json"
+            print(f"\n💾 Saving new list configuration to '{target_cfg_path}'...")
+            
+            # Read existing items
+            raw_items = load_list_mappings(target_cfg_path, active_only=False)
+            
+            new_entry = {
+                "list_id": str(new_list_id),
+                "list_name": list_name,
+                "drive_item_id": drive_item_id or "",
+                "user_email": user_email or "",
+                "excel_file_name": excel_file_name or "",
+                "sheet_name": sheet_name,
+                "is_active": True
+            }
+
+            # Check if list_id already exists in JSON
+            existing_idx = next((i for i, item in enumerate(raw_items) if str(item.get("list_id")) == str(new_list_id)), None)
+            if existing_idx is not None:
+                raw_items[existing_idx] = new_entry
+            else:
+                raw_items.append(new_entry)
+
+            try:
+                # Determine absolute path for config file
+                import json
+                resolved_cfg_path = target_cfg_path
+                if not os.path.isabs(resolved_cfg_path) and not os.path.exists(resolved_cfg_path):
+                    project_root = os.path.dirname(os.path.abspath(__file__))
+                    alt_p = os.path.join(project_root, resolved_cfg_path)
+                    if os.path.exists(os.path.dirname(alt_p)):
+                        resolved_cfg_path = alt_p
+
+                with open(resolved_cfg_path, "w", encoding="utf-8") as f:
+                    json.dump(raw_items, f, indent=2, ensure_ascii=False)
+                print(f"✅ Configuration updated in '{resolved_cfg_path}'.")
+            except Exception as e:
+                print(f"⚠️ Could not save entry to config file: {e}")
+
+        return res
+    else:
+        print(f"❌ Failed to create ClickUp list '{name}'.")
+        return None
+
+
 def run_diagnose():
     """Runs the hierarchical access diagnostic for ClickUp Workspace."""
     print("\n--- Mode: Workspace Diagnostic ---")
@@ -591,7 +678,7 @@ def run_update_tasks_from_excel(
     updated_count = 0
 
     for index, row in df_raw.iterrows():
-        excel_row_num = index + 2
+        excel_row_num = index + 3
         needs_update_val = row.get(needs_update_col)
         clickup_id = str(row.get(clickup_id_col, "")).strip()
 
@@ -675,197 +762,235 @@ def run_update_tasks_from_excel(
 
 def run_create_tasks_from_excel(
     list_id: Optional[str] = None,
-    execution_limit: int = 3,
+    execution_limit: int = 30,
     drive_item_id: Optional[str] = None,
     user_email: Optional[str] = None,
     sheet_name: str = "Tareas",
     instruction_path: Optional[str] = None,
     model_name: Optional[str] = None,
-    config_file: Optional[str] = None
+    config_file: Optional[str] = None,
+    no_ai: bool = False
 ):
     """
     Reads tasks from Excel Online, uses Gemini AI to generate structured task descriptions,
     creates ClickUp tasks, writes ClickUp Task IDs back to Excel, and links dependencies.
+    Supports iterating over all active lists defined in list_config.json if list_id is not specified.
     """
-    # Fallback to list_config.json if list_id, drive_item_id or user_email are not provided
-    config_data = load_list_mappings(config_file, active_only=False)
-    active_cfg = None
-    if config_data:
-        if list_id:
-            active_cfg = next((c for c in config_data if str(c.get("list_id")) == str(list_id)), config_data[0])
+    config_data = load_list_mappings(config_file, active_only=True)
+    
+    if list_id:
+        # Target single list
+        target = next((c for c in config_data if str(c.get("list_id")) == str(list_id)), None)
+        if target:
+            targets = [target]
         else:
-            active_cfg = next((c for c in config_data if c.get("is_active")), config_data[0])
-
-    if active_cfg:
-        list_id = list_id or active_cfg.get("list_id")
-        drive_item_id = drive_item_id or active_cfg.get("drive_item_id")
-        user_email = user_email or active_cfg.get("user_email")
-        sheet_name = sheet_name or active_cfg.get("sheet_name", "Tareas")
-
-    if not list_id:
-        print("❌ Error: No List ID provided and no active list mapping found in list_config.json.")
+            targets = [{
+                "list_id": list_id,
+                "drive_item_id": drive_item_id,
+                "user_email": user_email,
+                "sheet_name": sheet_name
+            }]
+    elif config_data:
+        targets = config_data
+    else:
+        print("❌ Error: No List ID provided and no active list mappings found in list_config.json.")
         return
 
-    print(f"\n🚀 Starting integration process: Excel ➡️ ClickUp (Target List ID: {list_id})...")
+    print(f"\n--- Mode: Creating Tasks Excel ➡️ ClickUp ({len(targets)} List(s)) ---")
 
-    ms_client = MSGraphClient(user_email=user_email, drive_item_id=drive_item_id)
     clickup_api = ClickUpAPI()
-    story_gen = GeminiStoryGenerator(instruction_path=instruction_path, model=model_name)
+    story_gen = None if no_ai else GeminiStoryGenerator(instruction_path=instruction_path, model=model_name)
+    if story_gen:
+        story_gen.start_chat()
 
-    story_gen.start_chat()
+    total_created_across_lists = 0
 
-    df_raw = ms_client.download_excel_dataframe(sheet_name=sheet_name)
-    if df_raw.empty:
-        print(f"⚠️ Excel sheet '{sheet_name}' is empty.")
-        return
+    for idx, target in enumerate(targets, start=1):
+        target_list_id = target.get("list_id")
+        target_drive_id = target.get("drive_item_id") or drive_item_id
+        target_email = target.get("user_email") or user_email
+        target_sheet = target.get("sheet_name") or sheet_name
 
-    if "CLICKUP ID" not in df_raw.columns:
-        df_raw["CLICKUP ID"] = ""
-    df_raw["CLICKUP ID"] = df_raw["CLICKUP ID"].fillna("")
+        print(f"\n======================================================================")
+        print(f"📌 [{idx}/{len(targets)}] Processing List ID: {target_list_id}")
+        print(f"======================================================================")
 
-    id_map_excel_to_clickup = {}
-    for _, row in df_raw.iterrows():
-        excel_id = str(row.get("ID", "")).strip()
-        clickup_id = str(row.get("CLICKUP ID", "")).strip()
-        if excel_id and clickup_id and clickup_id.lower() != "nan":
-            id_map_excel_to_clickup[excel_id] = clickup_id
+        ms_client = MSGraphClient(user_email=target_email, drive_item_id=target_drive_id)
 
-    print(f"📋 Linked tasks discovered from previous executions: {len(id_map_excel_to_clickup)}")
-
-    processed_count = 0
-    deferred_dependencies = []
-
-    for index, row in df_raw.iterrows():
-        current_excel_id = str(row.get("ID", "")).strip()
-        existing_clickup_id = str(row.get("CLICKUP ID", "")).strip()
-
-        if existing_clickup_id != "":
+        try:
+            df_raw = ms_client.download_excel_dataframe(sheet_name=target_sheet)
+        except Exception as e:
+            print(f"❌ Failed to download Excel dataframe for list {target_list_id}: {e}")
             continue
 
-        processed_count += 1
+        if df_raw.empty:
+            print(f"⚠️ Excel sheet '{target_sheet}' is empty.")
+            continue
 
-        ai_content = []
+        clickup_col_idx = None
+        for col_i, col in enumerate(df_raw.columns, start=1):
+            if str(col).strip().upper() == "CLICKUP ID":
+                clickup_col_idx = col_i
+                break
 
-        comments_val = row.get("COMENTARIOS", "")
-        additional_details = (
-            f", Additional details: {str(comments_val).strip()}"
-            if pd.notna(comments_val) and str(comments_val).strip().lower() not in ["nan", ""]
-            else ""
-        )
-
-        area_str = clean_row_str(row, "ÁREA")
-        activity_str = clean_row_str(row, "DESCRIPCIÓN ACTIVIDAD")
-        phase_str = clean_row_str(row, "FASE")
-        tags_str = clean_row_str(row, "TAGS")
-
-        phase_context = f", Project Phase: {phase_str}" if phase_str else ""
-        tags_context = f", Associated Tags: {tags_str}" if tags_str else ""
-
-        prompt = (
-            f"I now need a ticket for {area_str} {phase_context} "
-            f"where the following task is performed: {activity_str}{additional_details}{tags_context}. "
-            f"The response you deliver must be unique since this is not a conversation; "
-            f"it must not contain an introduction or conclusion to the message."
-        )
-        ai_content.append(prompt)
-
-        for media_column in ["LINK IMAGENES", "LINK TRANSCRIPCION", "LINK CODIGO"]:
-            links = row.get(media_column, "")
-            parts = story_gen.prepare_multimedia_parts(links)
-            ai_content.extend(parts)
-
-        print(f"\n🤖 Generating description with Gemini AI for row {index + 2}...")
-        ai_response = story_gen.send_chat_message(ai_content)
-
-        assignee_ids = parse_multiple_assignees(row, clickup_api)
-        final_tags = parse_tags_list(row)
-        priority_clickup = parse_priority_val(row)
-
-        excel_status = str(row.get("ESTATUS", "")).strip().upper()
-        clickup_status = STATUS_MAP.get(excel_status, "pendiente")
-
-        title_id_str = clean_row_str(row, "CLICKUP TITLE ID")
-        task_name = f"{title_id_str} - {activity_str}" if title_id_str else activity_str
-
-        payload = {
-            "name": task_name,
-            "markdown_description": getattr(ai_response, "text", str(ai_response)),
-            "status": clickup_status,
-        }
-        if assignee_ids:
-            payload["assignees"] = assignee_ids
-        if final_tags:
-            payload["tags"] = final_tags
-        if priority_clickup:
-            payload["priority"] = priority_clickup
-
-        start_ms = parse_excel_date(row.get("INICIO ACT"))
-        due_ms = parse_excel_date(row.get("FIN ACT"))
-        if start_ms: payload["start_date"] = start_ms
-        if due_ms: payload["due_date"] = due_ms
-
-        print(f"📤 Creating ClickUp task: '{task_name}'...")
-        response = clickup_api.create_task(list_id, payload)
-
-        if response and response.status_code in [200, 201]:
-            new_task_id = response.json().get("id")
-            excel_row_index = index + 2
-
-            success = ms_client.update_excel_cell(excel_row_index, "AF", new_task_id, sheet_name=sheet_name)
-            if current_excel_id:
-                id_map_excel_to_clickup[current_excel_id] = new_task_id
-
-            dep_raw = str(row.get("DEPENDENCIAS", "")).strip()
-            dependency_excel_ids = re.findall(r"\d+", dep_raw)
-
-            if dependency_excel_ids:
-                print(f"  🔗 Processing dependencies for Excel ID {current_excel_id}: {dependency_excel_ids}")
-                for dep_excel_id in dependency_excel_ids:
-                    blocking_clickup_id = id_map_excel_to_clickup.get(dep_excel_id)
-                    if blocking_clickup_id:
-                        clickup_api.create_dependency(
-                            blocked_task_id=new_task_id,
-                            blocking_task_id=blocking_clickup_id
-                        )
-                    else:
-                        deferred_dependencies.append({
-                            "blocked_task_id": new_task_id,
-                            "dep_excel_id": dep_excel_id,
-                        })
-
-            if success:
-                print(f"✅ ClickUp ID {new_task_id} saved to Excel row {excel_row_index} (Excel ID: {current_excel_id})")
-            else:
-                print(f"⚠️ Task created, but failed to write ClickUp ID {new_task_id} back to Excel row {excel_row_index}")
+        if clickup_col_idx:
+            clickup_col_letter = col_index_to_letter(clickup_col_idx)
         else:
-            error_msg = response.text if response else "No response returned"
-            print(f"❌ Failed to create task '{task_name}': {error_msg}")
+            df_raw["CLICKUP ID"] = ""
+            clickup_col_letter = "AF"
 
-        if processed_count >= execution_limit:
-            print(f"\n🛑 Reached execution limit of {execution_limit} runs.")
-            break
-        time.sleep(1)
+        df_raw["CLICKUP ID"] = df_raw["CLICKUP ID"].fillna("")
 
-    if deferred_dependencies:
-        print(f"\n🔄 Resolving {len(deferred_dependencies)} pending deferred dependencies...")
-        for item in deferred_dependencies:
-            blocked_id = item["blocked_task_id"]
-            dep_id = item["dep_excel_id"]
-            blocking_clickup_id = id_map_excel_to_clickup.get(dep_id)
+        id_map_excel_to_clickup = {}
+        for _, row in df_raw.iterrows():
+            excel_id = str(row.get("ID", "")).strip()
+            c_id = str(row.get("CLICKUP ID", "")).strip()
+            if excel_id and c_id and c_id.lower() != "nan":
+                id_map_excel_to_clickup[excel_id] = c_id
 
-            if blocking_clickup_id:
-                clickup_api.create_dependency(
-                    blocked_task_id=blocked_id,
-                    blocking_task_id=blocking_clickup_id
-                )
+        print(f"📋 Linked tasks discovered from previous executions: {len(id_map_excel_to_clickup)}")
+
+        processed_count = 0
+        deferred_dependencies = []
+
+        for index, row in df_raw.iterrows():
+            current_excel_id = str(row.get("ID", "")).strip()
+            existing_clickup_id = str(row.get("CLICKUP ID", "")).strip()
+
+            if existing_clickup_id != "":
+                continue
+
+            processed_count += 1
+            total_created_across_lists += 1
+
+            comments_val = row.get("COMENTARIOS", "")
+            area_str = clean_row_str(row, "ÁREA")
+            activity_str = clean_row_str(row, "DESCRIPCIÓN ACTIVIDAD")
+            phase_str = clean_row_str(row, "FASE")
+            tags_str = clean_row_str(row, "TAGS")
+
+            if no_ai:
+                task_description = f"{activity_str}\n\n*Nota: Creado sin IA para pruebas*"
             else:
-                print(f"⚠️ Failed to link dependency: Excel ID {dep_id} does not have a mapped ClickUp ID.")
+                ai_content = []
+                additional_details = (
+                    f", Additional details: {str(comments_val).strip()}"
+                    if pd.notna(comments_val) and str(comments_val).strip().lower() not in ["nan", ""]
+                    else ""
+                )
 
-    if processed_count > 0:
+                phase_context = f", Project Phase: {phase_str}" if phase_str else ""
+                tags_context = f", Associated Tags: {tags_str}" if tags_str else ""
+
+                prompt = (
+                    f"I now need a ticket for {area_str} {phase_context} "
+                    f"where the following task is performed: {activity_str}{additional_details}{tags_context}. "
+                    f"The response you deliver must be unique since this is not a conversation; "
+                    f"it must not contain an introduction or conclusion to the message."
+                )
+                ai_content.append(prompt)
+
+                for media_column in ["LINK IMAGENES", "LINK TRANSCRIPCION", "LINK CODIGO"]:
+                    links = row.get(media_column, "")
+                    parts = story_gen.prepare_multimedia_parts(links)
+                    ai_content.extend(parts)
+
+                print(f"\n🤖 Generating description with Gemini AI for row {index + 3}...")
+                ai_response = story_gen.send_chat_message(ai_content)
+                task_description = getattr(ai_response, "text", str(ai_response))
+
+            assignee_ids = parse_multiple_assignees(row, clickup_api)
+            final_tags = parse_tags_list(row)
+            priority_clickup = parse_priority_val(row)
+
+            excel_status = str(row.get("ESTATUS", "")).strip().upper()
+            clickup_status = STATUS_MAP.get(excel_status, "pendiente")
+
+            title_id_str = clean_row_str(row, "CLICKUP TITLE ID")
+            task_name = f"{title_id_str} - {activity_str}" if title_id_str else activity_str
+
+            payload = {
+                "name": task_name,
+                "markdown_description": task_description,
+                "status": clickup_status,
+            }
+            if assignee_ids:
+                payload["assignees"] = assignee_ids
+            if final_tags:
+                payload["tags"] = final_tags
+            if priority_clickup:
+                payload["priority"] = priority_clickup
+
+            start_ms = excel_date_to_clickup_ms(row.get("INICIO ACT"))
+            due_ms = excel_date_to_clickup_ms(row.get("FIN ACT"))
+            if start_ms: payload["start_date"] = start_ms
+            if due_ms: payload["due_date"] = due_ms
+
+            print(f"📤 Creating ClickUp task: '{task_name}'...")
+            response = clickup_api.create_task(target_list_id, payload)
+
+            if response and response.status_code in [200, 201]:
+                new_task_id = response.json().get("id")
+                excel_row_index = index + 3
+
+                success = ms_client.update_excel_cell(excel_row_index, clickup_col_letter, new_task_id, sheet_name=target_sheet)
+                if current_excel_id:
+                    id_map_excel_to_clickup[current_excel_id] = new_task_id
+
+                dep_raw = str(row.get("DEPENDENCIAS", "")).strip()
+                dependency_excel_ids = re.findall(r"\d+", dep_raw)
+
+                if dependency_excel_ids:
+                    print(f"  🔗 Processing dependencies for Excel ID {current_excel_id}: {dependency_excel_ids}")
+                    for dep_excel_id in dependency_excel_ids:
+                        blocking_clickup_id = id_map_excel_to_clickup.get(dep_excel_id)
+                        if blocking_clickup_id:
+                            clickup_api.create_dependency(
+                                blocked_task_id=new_task_id,
+                                blocking_task_id=blocking_clickup_id
+                            )
+                        else:
+                            deferred_dependencies.append({
+                                "blocked_task_id": new_task_id,
+                                "dep_excel_id": dep_excel_id,
+                            })
+
+                if success:
+                    print(f"✅ ClickUp ID {new_task_id} saved to Excel row {excel_row_index} (Column {clickup_col_letter}, Excel ID: {current_excel_id})")
+                else:
+                    print(f"⚠️ Task created, but failed to write ClickUp ID {new_task_id} back to Excel row {excel_row_index} (Column {clickup_col_letter})")
+            else:
+                error_msg = response.text if response else "No response returned"
+                print(f"❌ Failed to create task '{task_name}': {error_msg}")
+
+            if processed_count >= execution_limit:
+                print(f"\n🛑 Reached execution limit of {execution_limit} runs for list {target_list_id}.")
+                break
+            time.sleep(1)
+
+        if deferred_dependencies:
+            print(f"\n🔄 Resolving {len(deferred_dependencies)} pending deferred dependencies...")
+            for item in deferred_dependencies:
+                blocked_id = item["blocked_task_id"]
+                dep_id = item["dep_excel_id"]
+                blocking_clickup_id = id_map_excel_to_clickup.get(dep_id)
+
+                if blocking_clickup_id:
+                    clickup_api.create_dependency(
+                        blocked_task_id=blocked_id,
+                        blocking_task_id=blocking_clickup_id
+                    )
+                else:
+                    print(f"⚠️ Failed to link dependency: Excel ID {dep_id} does not have a mapped ClickUp ID.")
+
+        if idx < len(targets):
+            time.sleep(1.5)
+
+    if story_gen and total_created_across_lists > 0:
         story_gen.print_metrics_summary()
         story_gen.log_metrics_to_bigquery(process_name="create-tasks-from-excel")
     else:
-        print("\nNo pending Excel tasks were found to process.")
+        print("\nNo pending Excel tasks were found to process across any target lists.")
 
 
 def run_upload_gcs(
@@ -996,6 +1121,7 @@ def main():
     c_parser.add_argument("--instruction-file", type=str, help="Custom path to system_instruction.txt file")
     c_parser.add_argument("--model", type=str, help="Gemini model name (e.g. gemini-2.5-flash, gemini-1.5-flash)")
     c_parser.add_argument("--config-file", type=str, help="Path to JSON/TXT file containing list_id to drive_item_id mappings (default: list_config.json)")
+    c_parser.add_argument("--no-ai", action="store_true", help="Bypass Gemini AI description generation and use raw activity description for fast testing")
 
     # Subcommand 9: update-tasks-from-excel
     u_parser = subparsers.add_parser("update-tasks-from-excel", help="Updates existing ClickUp tasks where Excel column 'NEEDS UPDATE' is TRUE, using 'UPDATE PROMPT', current description, and media links")
@@ -1014,10 +1140,18 @@ def main():
     gcs_parser.add_argument("--dir", type=str, help="Directory path to scan and upload all files from")
     gcs_parser.add_argument("--bucket", type=str, default="pm_clickup_data", help="GCS Bucket name (default: pm_clickup_data)")
 
-    # Subcommand 10: clean-gcs-bucket
-    clean_gcs_parser = subparsers.add_parser("clean-gcs-bucket", help="Deletes files in a Google Cloud Storage bucket")
-    clean_gcs_parser.add_argument("--bucket", type=str, default="pm_clickup_data", help="GCS Bucket name (default: pm_clickup_data)")
-    clean_gcs_parser.add_argument("--include-folders", action="store_true", help="Also delete directory placeholder blobs")
+    # Subcommand 11: create-list
+    create_list_parser = subparsers.add_parser("create-list", help="Creates a new list in ClickUp inside a Folder or Space and optionally saves it to list_config.json")
+    create_list_parser.add_argument("--name", type=str, required=True, help="Name of the new ClickUp List")
+    create_list_parser.add_argument("--folder-id", type=str, help="Folder ID where the list will be created")
+    create_list_parser.add_argument("--space-id", type=str, help="Space ID where the list will be created (if creating list outside a folder)")
+    create_list_parser.add_argument("--content", type=str, help="Description/content for the new list")
+    create_list_parser.add_argument("--save-config", action="store_true", help="Save the new list entry automatically to list_config.json")
+    create_list_parser.add_argument("--drive-item-id", type=str, help="OneDrive item ID of the associated Excel file")
+    create_list_parser.add_argument("--user-email", type=str, help="Microsoft 365 User Email owning the OneDrive file")
+    create_list_parser.add_argument("--excel-file-name", type=str, help="Associated Excel file name")
+    create_list_parser.add_argument("--sheet-name", type=str, default="Tareas", help="Worksheet name in Excel (default: Tareas)")
+    create_list_parser.add_argument("--config-file", type=str, help="Path to JSON/TXT file containing list mappings (default: list_config.json)")
 
     args = parser.parse_args()
     
@@ -1095,7 +1229,8 @@ def main():
             sheet_name=args.sheet_name,
             instruction_path=args.instruction_file,
             model_name=args.model,
-            config_file=config_file
+            config_file=config_file,
+            no_ai=args.no_ai
         )
     elif args.command == "update-tasks-from-excel":
         config_file = getattr(args, "config_file", None)
@@ -1119,6 +1254,20 @@ def main():
         run_clean_gcs_bucket(
             bucket_name=args.bucket,
             exclude_folders=not args.include_folders
+        )
+    elif args.command == "create-list":
+        config_file = getattr(args, "config_file", None)
+        run_create_list(
+            name=args.name,
+            folder_id=args.folder_id,
+            space_id=args.space_id,
+            content=args.content,
+            save_to_config=args.save_config,
+            drive_item_id=args.drive_item_id,
+            user_email=args.user_email,
+            excel_file_name=args.excel_file_name,
+            sheet_name=args.sheet_name,
+            config_file=config_file
         )
     else:
         parser.print_help()

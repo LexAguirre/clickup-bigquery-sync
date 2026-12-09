@@ -259,6 +259,68 @@ class ClickUpAPI:
             return response.json().get("comments", [])
         return []
 
+    def get_teams(self) -> List[Dict[str, Any]]:
+        """Gets all teams (workspaces) accessible by the user."""
+        response = self._request_with_retry("GET", f"{CLICKUP_BASE_URL}/team")
+        if response and response.status_code == 200:
+            return response.json().get("teams", [])
+        return []
+
+    def get_spaces(self, team_id: str) -> List[Dict[str, Any]]:
+        """Gets all spaces inside a workspace (team_id)."""
+        response = self._request_with_retry("GET", f"{CLICKUP_BASE_URL}/team/{team_id}/space")
+        if response and response.status_code == 200:
+            return response.json().get("spaces", [])
+        return []
+
+    def get_folders(self, space_id: str) -> List[Dict[str, Any]]:
+        """Gets all folders inside a space_id."""
+        response = self._request_with_retry("GET", f"{CLICKUP_BASE_URL}/space/{space_id}/folder")
+        if response and response.status_code == 200:
+            return response.json().get("folders", [])
+        return []
+
+    def create_list(
+        self,
+        name: str,
+        folder_id: Optional[str] = None,
+        space_id: Optional[str] = None,
+        content: Optional[str] = None,
+        due_date_ms: Optional[int] = None,
+        priority: Optional[int] = None,
+        assignee_id: Optional[int] = None,
+        status: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Creates a new List in ClickUp either inside a Folder (folder_id) or directly in a Space / Folderless (space_id).
+        """
+        if folder_id:
+            url = f"{CLICKUP_BASE_URL}/folder/{folder_id}/list"
+        elif space_id:
+            url = f"{CLICKUP_BASE_URL}/space/{space_id}/list"
+        else:
+            raise ValueError("Either 'folder_id' or 'space_id' must be provided to create a ClickUp List.")
+
+        payload: Dict[str, Any] = {"name": name}
+        if content:
+            payload["content"] = content
+        if due_date_ms is not None:
+            payload["due_date"] = int(due_date_ms)
+        if priority is not None:
+            payload["priority"] = int(priority)
+        if assignee_id is not None:
+            payload["assignee"] = int(assignee_id)
+        if status:
+            payload["status"] = status
+
+        response = self._request_with_retry("POST", url, json=payload)
+        if response and response.status_code in [200, 201]:
+            return response.json()
+        
+        err_msg = response.text if response else "No response returned"
+        print(f"❌ Failed to create ClickUp list '{name}': {err_msg}")
+        return None
+
     def explore_and_diagnose_access(self) -> None:
         """
         Hierarchically explores the full access tree of your current Token.
