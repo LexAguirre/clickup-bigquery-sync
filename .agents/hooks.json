@@ -1,0 +1,30 @@
+{
+  "production-command-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "../.venv/bin/python ../scripts/agy_pre_command_guard.py || python3 ../scripts/agy_pre_command_guard.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "post-edit-format-and-arch": {
+    "PostToolUse": [
+      {
+        "matcher": "edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "../.venv/bin/python ../scripts/agy_post_edit_check.py || python3 ../scripts/agy_post_edit_check.py",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}
