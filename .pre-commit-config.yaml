@@ -1,0 +1,36 @@
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: trailing-whitespace
+        args: [--markdown-linebreak-ext=md]
+      - id: end-of-file-fixer
+      - id: check-yaml
+      - id: check-json
+      - id: check-toml
+      - id: check-added-large-files
+        args: [--maxkb=1000]
+      - id: check-merge-conflict
+      - id: detect-private-key
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.7
+    hooks:
+      - id: ruff-check
+        args: [--fix]
+      - id: ruff-format
+
+  - repo: local
+    hooks:
+      - id: architecture-guard
+        name: architecture & compound engineering guardrails
+        entry: bash -c '(.venv/bin/python scripts/check_architecture.py || python3 scripts/check_architecture.py)'
+        language: system
+        pass_filenames: false
+        always_run: true
+      - id: pytest-invariants
+        name: pytest regression suite
+        entry: bash -c 'if [ -x .venv/bin/pytest ]; then .venv/bin/pytest; else pytest; fi'
+        language: system
+        pass_filenames: false
+        always_run: true

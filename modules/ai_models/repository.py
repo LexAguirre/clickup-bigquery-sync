@@ -1,27 +1,34 @@
-import os
+"""
+Google GenAI SDK Repository for stateful Gemini chat sessions, multimedia context,
+token usage tracking, and BigQuery metrics logging.
+"""
+
 import mimetypes
-from typing import List, Dict, Any, Optional
+import os
+import time
+from typing import Any, Dict, List, Optional
+
 import pandas as pd
 from google import genai
 from google.genai import types
+from google.genai.errors import APIError
 
-from src.config import GCP_PROJECT_ID, DATASTORE_LOCATION, GEMINI_MODEL, GEMINI_LOCATION, get_gemini_model_pricing
-
-DEFAULT_INSTRUCTION_FILE = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    "instructions",
-    "system_instruction.txt"
+from modules.config import (
+    GCP_PROJECT_ID,
+    GEMINI_LOCATION,
+    GEMINI_MODEL,
+    PROJECT_ROOT,
+    get_gemini_model_pricing,
 )
 
+DEFAULT_INSTRUCTION_FILE = os.path.join(PROJECT_ROOT, "instructions", "system_instruction.txt")
 DEFAULT_UPDATE_INSTRUCTION_FILE = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    "instructions",
-    "update_task_instruction.txt"
+    PROJECT_ROOT, "instructions", "update_task_instruction.txt"
 )
 
 
 def load_system_instruction(instruction_path: Optional[str] = None) -> str:
-    """Loads system instruction from text file, falling back to default system_instruction.txt."""
+    """Loads system instruction text from file, falling back to default system_instruction.txt."""
     path = instruction_path or DEFAULT_INSTRUCTION_FILE
     if os.path.exists(path):
         try:
@@ -34,62 +41,54 @@ def load_system_instruction(instruction_path: Optional[str] = None) -> str:
     return ""
 
 
-class GeminiStoryGenerator:
-    """Wrapper around Google GenAI SDK for generating task descriptions from Excel rows using Gemini."""
+class GeminiStoryRepository:
+    """Wrapper around Google GenAI SDK for generating and updating ClickUp stories."""
 
     def __init__(
         self,
         project_id: Optional[str] = GCP_PROJECT_ID,
         location_id: Optional[str] = None,
         model: Optional[str] = None,
-        instruction_path: Optional[str] = None
+        instruction_path: Optional[str] = None,
     ):
         self.project_id = project_id or "ia-test-494620"
         self.location_id = location_id or GEMINI_LOCATION
         self.model = model or GEMINI_MODEL
         self.instruction_path = instruction_path
 
-        # Dynamic pricing rates per 1,000,000 tokens (USD) based on model name
         pricing = get_gemini_model_pricing(self.model)
         self.input_cost_per_m = pricing["input"]
         self.output_cost_per_m = pricing["output"]
 
-        # Initialize Google GenAI Enterprise Client
         self.client = genai.Client(
             enterprise=True,
             project=self.project_id,
-            location=self.location_id
+            location=self.location_id,
         )
 
         self.chat_session = None
-        self.call_history = []
+        self.call_history: List[Dict[str, Any]] = []
         self.total_prompt_tokens = 0
         self.total_candidate_tokens = 0
         self.total_tokens = 0
 
-    def start_chat(self, system_instruction: Optional[str] = None):
-        """Initializes or resets a stateful chat session with memory loaded from file or parameter."""
-        instruction = system_instruction
-        if not instruction:
-            instruction = load_system_instruction(self.instruction_path)
-
+    def start_chat(self, system_instruction: Optional[str] = None) -> None:
+        """Initializes or resets a stateful chat session with system instructions."""
+        instruction = system_instruction or load_system_instruction(self.instruction_path)
         config = types.GenerateContentConfig()
         if instruction:
             config.system_instruction = instruction
 
-        self.chat_session = self.client.chats.create(
-            model=self.model,
-            config=config
-        )
+        self.chat_session = self.client.chats.create(model=self.model, config=config)
         print("🧠 New chat session initialized with system instruction and conversational memory.")
 
-    def send_chat_message(self, content: Any, max_retries: int = 5, initial_backoff: float = 2.0) -> Any:
-        """
-        Sends a message to the active chat session with exponential backoff retry for HTTP 429 Rate Limits / Quotas.
-        """
-        import time
-        from google.genai.errors import APIError
-
+    def send_chat_message(
+        self,
+        content: Any,
+        max_retries: int = 5,
+        initial_backoff: float = 2.0,
+    ) -> Any:
+        """Sends a message to the active chat session with exponential backoff on HTTP 429."""
         if self.chat_session is None:
             self.start_chat()
 
@@ -102,8 +101,13 @@ class GeminiStoryGenerator:
             except APIError as e:
                 status_code = getattr(e, "code", None) or getattr(e, "status_code", None)
                 msg = str(e)
-                if (status_code == 429 or "RESOURCE_EXHAUSTED" in msg or "429" in msg) and attempt < max_retries:
-                    print(f"  ⚠️ Rate limit / quota reached (429 RESOURCE_EXHAUSTED). Retrying in {backoff:.1f}s (Attempt {attempt}/{max_retries})...")
+                if (
+                    status_code == 429 or "RESOURCE_EXHAUSTED" in msg or "429" in msg
+                ) and attempt < max_retries:
+                    print(
+                        f"  ⚠️ Rate limit / quota reached (429 RESOURCE_EXHAUSTED). "
+                        f"Retrying in {backoff:.1f}s (Attempt {attempt}/{max_retries})..."
+                    )
                     time.sleep(backoff)
                     backoff *= 2.0
                 else:
@@ -111,13 +115,16 @@ class GeminiStoryGenerator:
             except Exception as e:
                 msg = str(e)
                 if ("RESOURCE_EXHAUSTED" in msg or "429" in msg) and attempt < max_retries:
-                    print(f"  ⚠️ Rate limit / quota reached (429 RESOURCE_EXHAUSTED). Retrying in {backoff:.1f}s (Attempt {attempt}/{max_retries})...")
+                    print(
+                        f"  ⚠️ Rate limit / quota reached (429 RESOURCE_EXHAUSTED). "
+                        f"Retrying in {backoff:.1f}s (Attempt {attempt}/{max_retries})..."
+                    )
                     time.sleep(backoff)
                     backoff *= 2.0
                 else:
                     raise e
 
-    def _record_usage(self, usage_metadata: Any):
+    def _record_usage(self, usage_metadata: Any) -> None:
         if not usage_metadata:
             return
 
@@ -133,20 +140,23 @@ class GeminiStoryGenerator:
         self.total_candidate_tokens += candidate_tokens
         self.total_tokens += total_tokens
 
-        self.call_history.append({
-            "call_index": len(self.call_history) + 1,
-            "prompt_tokens": prompt_tokens,
-            "candidate_tokens": candidate_tokens,
-            "total_tokens": total_tokens,
-            "total_cost": call_total_cost
-        })
+        self.call_history.append(
+            {
+                "call_index": len(self.call_history) + 1,
+                "prompt_tokens": prompt_tokens,
+                "candidate_tokens": candidate_tokens,
+                "total_tokens": total_tokens,
+                "total_cost": call_total_cost,
+            }
+        )
 
-    def prepare_multimedia_parts(self, links_str: Any) -> List[Any]:
-        """Converts comma-separated GCS links into types.Part.from_uri objects."""
-        if not links_str or pd.isna(links_str) or str(links_str).strip().lower() == 'nan':
+    @staticmethod
+    def prepare_multimedia_parts(links_str: Any) -> List[Any]:
+        """Converts comma-separated GCS or HTTP(S) URIs into google.genai.types.Part objects."""
+        if not links_str or pd.isna(links_str) or str(links_str).strip().lower() == "nan":
             return []
 
-        parts = []
+        parts: List[Any] = []
         links = [link.strip() for link in str(links_str).split(",") if link.strip()]
         manual_mapping = {
             ".py": "text/x-python",
@@ -155,11 +165,13 @@ class GeminiStoryGenerator:
             ".jpg": "image/jpeg",
             ".jpeg": "image/jpeg",
             ".txt": "text/plain",
-            ".csv": "text/csv"
+            ".csv": "text/csv",
         }
 
         for uri in links:
-            if not (uri.startswith("gs://") or uri.startswith("http://") or uri.startswith("https://")):
+            if not (
+                uri.startswith("gs://") or uri.startswith("http://") or uri.startswith("https://")
+            ):
                 continue
 
             mime_type = None
@@ -173,13 +185,12 @@ class GeminiStoryGenerator:
             if not mime_type or mime_type == "application/octet-stream":
                 mime_type = "text/plain"
 
-            part = types.Part.from_uri(file_uri=uri, mime_type=mime_type)
-            parts.append(part)
+            parts.append(types.Part.from_uri(file_uri=uri, mime_type=mime_type))
 
         return parts
 
-    def print_metrics_summary(self):
-        """Prints a human-readable summary of token usage and costs."""
+    def print_metrics_summary(self) -> None:
+        """Prints a formatted summary of token consumption and estimated USD costs."""
         call_count = len(self.call_history)
         if call_count == 0:
             print("No API transactions have occurred yet.")
@@ -193,9 +204,9 @@ class GeminiStoryGenerator:
         total_candidate_cost = (self.total_candidate_tokens / 1_000_000) * self.output_cost_per_m
         total_cost = total_prompt_cost + total_candidate_cost
 
-        print("\n" + "="*50)
+        print("\n" + "=" * 50)
         print(" 📊 GEMINI API USAGE & FINANCIAL METRICS")
-        print("="*50)
+        print("=" * 50)
         print(f"Total API Calls Executed: {call_count}")
         print("\n--- TOKEN TOTALS & MEANS ---")
         print(f"Total Tokens:      {self.total_tokens:,}")
@@ -208,10 +219,10 @@ class GeminiStoryGenerator:
         print(f"Prompt Cost:       ${total_prompt_cost:.6f}")
         print(f"Candidate Cost:    ${total_candidate_cost:.6f}")
         print(f"Total Cost:        ${total_cost:.6f}")
-        print("="*50 + "\n")
+        print("=" * 50 + "\n")
 
-    def log_metrics_to_bigquery(self, process_name: str):
-        """Persists process execution usage metrics directly into BigQuery."""
+    def log_metrics_to_bigquery(self, process_name: str) -> None:
+        """Persists aggregated process usage metrics into BigQuery via UsageLogsRepository."""
         call_count = len(self.call_history)
         if call_count == 0:
             return
@@ -221,9 +232,10 @@ class GeminiStoryGenerator:
         total_cost = total_prompt_cost + total_candidate_cost
 
         try:
-            from src.bigquery_client import BigQuerySyncManager
-            bq_sync = BigQuerySyncManager()
-            bq_sync.log_process_usage(
+            from modules.usage_logs.repository import UsageLogsRepository
+
+            usage_repo = UsageLogsRepository()
+            usage_repo.create(
                 process_name=process_name,
                 model_name=self.model,
                 amount_of_calls=call_count,
@@ -232,7 +244,10 @@ class GeminiStoryGenerator:
                 total_tokens=self.total_tokens,
                 context_cost=total_prompt_cost,
                 output_cost=total_candidate_cost,
-                total_cost=total_cost
+                total_cost=total_cost,
+            )
+            print(
+                f"📊 Process usage logged to BigQuery table '{usage_repo.bq_repo.dataset_id}.{usage_repo.table_id}'."
             )
         except Exception as e:
             print(f"⚠️ Failed to log usage metrics to BigQuery: {e}")
