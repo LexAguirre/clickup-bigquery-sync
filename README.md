@@ -38,7 +38,6 @@ A Python integration toolkit for automated synchronization and workflow automati
 # ClickUp API Configuration
 CLICKUP_BASE_URL=https://api.clickup.com/api/v2
 CLICKUP_TOKEN=your_clickup_token
-CLICKUP_LIST_IDS=1600210000001089,901705208158
 
 # Google Cloud Configuration
 GCP_PROJECT_ID=your_gcp_project_id
@@ -61,7 +60,7 @@ MS_USER_EMAIL=user@domain.com
 ```json
 [
   {
-    "list_id": "1600210000001089",
+    "list_id": "549854957",
     "list_name": "Proyectos_Desarrollo",
     "drive_item_id": "01ABCDEF12345678",
     "user_email": "user@domain.com",
@@ -166,11 +165,9 @@ python main.py crud-usage-logs --action read --limit 10
 
 # CREATE: Manually insert a process usage record (costs automatically calculated if omitted)
 python main.py crud-usage-logs --action create --process-name manual-task --model-name gemini-2.5-flash --calls 1 --context-tokens 2000 --output-tokens 300
-python main.py crud-usage-logs --action create --process-name create-tasks-from-excel --model-name gemini-3.5-flash-lite --calls 3 --context-tokens 24415 --output-tokens 1638
 
 # UPDATE: Update fields of a specific log entry by --log-id
 python main.py crud-usage-logs --action update --log-id <LOG_ID> --process-name updated-process-name
-python main.py crud-usage-logs --action update --log-id 9b82c83f-b9ff-4cea-a523-5926129c6437 --process-name create-tasks-from-excel --model-name gemini-3.5-flash-lite --calls 3 --context-tokens 24415 --output-tokens 1638
 
 # DELETE: Remove a log record by --log-id
 python main.py crud-usage-logs --action delete --log-id <LOG_ID>
@@ -200,7 +197,7 @@ python main.py sync-clickup-to-excel --config-file list_config.json
 #### 8. Create User Stories with Gemini AI (`create-tasks-from-excel`)
 Generates enriched tickets in ClickUp from unlinked Excel rows using instructions from `instructions/system_instruction.txt`:
 ```bash
-python main.py create-tasks-from-excel --list-id 1600210000001089 --limit 3
+python main.py create-tasks-from-excel --list-id 95864895645 --limit 3
 ```
 
 #### 9. Update User Stories with Gemini AI (`update-tasks-from-excel`)

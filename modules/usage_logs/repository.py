@@ -203,8 +203,8 @@ class UsageLogsRepository:
                 COALESCE(SUM(context_cost), 0.0) as total_context_cost,
                 COALESCE(SUM(output_cost), 0.0) as total_output_cost,
                 COALESCE(SUM(total_cost), 0.0) as total_cost,
-                COALESCE(AVG(total_tokens), 0.0) as avg_tokens_per_record,
-                COALESCE(AVG(total_cost), 0.0) as avg_cost_per_record
+                COALESCE(SAFE_DIVIDE(SUM(total_tokens), SUM(amount_of_calls)), 0.0) as avg_tokens_per_call,
+                COALESCE(SAFE_DIVIDE(SUM(total_cost), SUM(amount_of_calls)), 0.0) as avg_cost_per_call
             FROM {self._full_table_name}
             {where_str}
         """
@@ -234,7 +234,9 @@ class UsageLogsRepository:
                     COALESCE(SUM(total_tokens), 0) as total_tokens,
                     COALESCE(SUM(context_cost), 0.0) as total_context_cost,
                     COALESCE(SUM(output_cost), 0.0) as total_output_cost,
-                    COALESCE(SUM(total_cost), 0.0) as total_cost
+                    COALESCE(SUM(total_cost), 0.0) as total_cost,
+                    COALESCE(SAFE_DIVIDE(SUM(total_tokens), SUM(amount_of_calls)), 0.0) as avg_tokens_per_call,
+                    COALESCE(SAFE_DIVIDE(SUM(total_cost), SUM(amount_of_calls)), 0.0) as avg_cost_per_call
                 FROM {self._full_table_name}
                 {where_str}
                 GROUP BY group_key
