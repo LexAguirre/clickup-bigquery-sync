@@ -125,6 +125,15 @@ def crud_usage_logs_service(
         print(f"❌ Invalid action '{action}'. Choose from: create, read, update, delete.")
 
 
+def calculate_per_ticket_averages(
+    total_tokens: int, total_cost: float, total_calls: int
+) -> tuple[float, float]:
+    """Calculates real per-ticket (per-API-call) average tokens and USD cost."""
+    if not total_calls or total_calls <= 0:
+        return 0.0, 0.0
+    return total_tokens / total_calls, total_cost / total_calls
+
+
 def get_usage_stats_service(
     process_name: Optional[str] = None,
     model_name: Optional[str] = None,
@@ -173,8 +182,9 @@ def get_usage_stats_service(
     c_cost = summary.get("total_context_cost", 0.0)
     o_cost = summary.get("total_output_cost", 0.0)
     t_cost = summary.get("total_cost", 0.0)
-    avg_tok = summary.get("avg_tokens_per_record", 0.0)
-    avg_cost = summary.get("avg_cost_per_record", 0.0)
+    fallback_tok, fallback_cost = calculate_per_ticket_averages(t_tok, t_cost, total_calls)
+    avg_tok = summary.get("avg_tokens_per_call", fallback_tok)
+    avg_cost = summary.get("avg_cost_per_call", fallback_cost)
 
     print("📊 GENERAL TOTALS:")
     print(f"   ├─ 📁 Total Executions / Logs: {total_records:,}")
@@ -185,21 +195,25 @@ def get_usage_stats_service(
     print(f"   ├─ 💵 Total Estimated Cost:    ${t_cost:,.6f} USD")
     print(f"   │    ├─ Prompt Cost:          ${c_cost:,.6f} USD")
     print(f"   │    └─ Output Cost:          ${o_cost:,.6f} USD")
-    print(f"   ├─ ⚡ Avg Tokens / Execution:  {avg_tok:,.2f}")
-    print(f"   └─ 💰 Avg Cost / Execution:    ${avg_cost:,.6f} USD\n")
+    print(f"   ├─ ⚡ Avg Tokens / Ticket:     {avg_tok:,.2f}")
+    print(f"   └─ 💰 Avg Cost / Ticket:       ${avg_cost:,.6f} USD\n")
 
     if breakdown:
         group_label = group_by.capitalize() if group_by else "Group"
         print(f"📋 BREAKDOWN BY {group_label.upper()}:")
         print(
-            f"{'Key':<35} | {'Records':<8} | {'Calls':<8} | {'Total Tokens':<14} | {'Total Cost (USD)':<16}"
+            f"{'Key':<32} | {'Records':<7} | {'Calls':<7} | {'Total Tokens':<13} | {'Total Cost':<12} | {'Avg/Ticket':<12}"
         )
-        print("-" * 90)
+        print("-" * 98)
         for row in breakdown:
-            key = str(row.get("group_key", "N/A"))[:34]
+            key = str(row.get("group_key", "N/A"))[:31]
             recs = row.get("total_records", 0)
             calls = row.get("total_calls", 0)
             toks = row.get("total_tokens", 0)
             cost = row.get("total_cost", 0.0)
-            print(f"{key:<35} | {recs:<8} | {calls:<8} | {toks:<14,} | ${cost:<15.6f}")
-        print("-" * 90 + "\n")
+            _, row_avg_cost = calculate_per_ticket_averages(toks, cost, calls)
+            avg_ticket_cost = row.get("avg_cost_per_call", row_avg_cost)
+            print(
+                f"{key:<32} | {recs:<7} | {calls:<7} | {toks:<13,} | ${cost:<11.6f} | ${avg_ticket_cost:<11.6f}"
+            )
+        print("-" * 98 + "\n")
