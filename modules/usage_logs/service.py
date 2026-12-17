@@ -121,8 +121,30 @@ def crud_usage_logs_service(
         if success:
             print(f"✅ Record '{log_id}' deleted successfully from BigQuery.")
 
+    elif action == "recalculate-costs":
+        models = [model_name] if model_name else repo.get_distinct_models()
+        if not models:
+            print("🔍 No models found in BigQuery usage logs to recalculate.")
+            return
+        total_updated = 0
+        for mdl in models:
+            rates = get_gemini_model_pricing(mdl)
+            affected = repo.recalculate_costs_for_model(
+                model_name=mdl,
+                input_rate_per_m=rates["input"],
+                output_rate_per_m=rates["output"],
+            )
+            total_updated += affected
+            print(
+                f"   ✅ Model '{mdl}': recalculated {affected} record(s) "
+                f"(Input: ${rates['input']}/1M, Output: ${rates['output']}/1M)."
+            )
+        print(f"✨ Finished cost recalculation. Total updated records: {total_updated}.")
+
     else:
-        print(f"❌ Invalid action '{action}'. Choose from: create, read, update, delete.")
+        print(
+            f"❌ Invalid action '{action}'. Choose from: create, read, update, delete, recalculate-costs."
+        )
 
 
 def calculate_per_ticket_averages(

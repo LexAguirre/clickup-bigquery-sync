@@ -127,10 +127,14 @@ def get_gemini_model_pricing(model_name: Optional[str] = None) -> Dict[str, floa
     if target_model in GEMINI_MODEL_PRICING:
         return GEMINI_MODEL_PRICING[target_model]
 
-    if "flash-lite" in target_model or "8b" in target_model:
+    if "3.1-flash-lite" in target_model:
+        return {"input": 0.25, "output": 1.50}
+    if "3.5-flash-lite" in target_model or "flash-lite" in target_model:
+        return {"input": 0.30, "output": 2.50}
+    if "8b" in target_model:
         return {"input": 0.0375, "output": 0.15}
     if "flash" in target_model:
-        return {"input": 0.075, "output": 0.30}
+        return {"input": 0.30, "output": 2.50}
     if "pro" in target_model:
         return {"input": 1.25, "output": 5.00}
 

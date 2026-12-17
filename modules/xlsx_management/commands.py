@@ -7,6 +7,7 @@ import argparse
 from modules.config import parse_list_ids_arg
 from modules.constants import DEFAULT_EXCEL_SHEET
 from modules.xlsx_management.service import (
+    remove_excel_tasks_service,
     search_excel_service,
     sync_clickup_to_excel_service,
     sync_excel_to_clickup_service,
@@ -41,6 +42,18 @@ def _handle_sync_clickup_to_excel(args: argparse.Namespace) -> None:
         user_email=args.user_email,
         sheet_name=args.sheet_name,
         config_file=args.config_file,
+    )
+
+
+def _handle_remove_excel_tasks(args: argparse.Namespace) -> None:
+    remove_excel_tasks_service(
+        raw_task_ids=args.ids,
+        list_id=args.list_id,
+        drive_item_id=args.drive_item_id,
+        user_email=args.user_email,
+        sheet_name=args.sheet_name,
+        config_file=args.config_file,
+        dry_run=args.dry_run,
     )
 
 
@@ -123,3 +136,40 @@ def register_commands(subparsers: argparse._SubParsersAction) -> None:
         help="Path to JSON/TXT file containing list_id to drive_item_id mappings",
     )
     c2e_parser.set_defaults(handler=_handle_sync_clickup_to_excel)
+
+    rm_parser = subparsers.add_parser(
+        "remove-excel-tasks",
+        help="Removes tasks by Column A 'ID' from Excel Online, bridges dependencies, and renumbers IDs without breaking formulas",
+    )
+    rm_parser.add_argument(
+        "--ids",
+        type=str,
+        required=True,
+        help="Comma-separated task IDs from Column A 'ID' (e.g. \"34, 56, 78, 90, 284\")",
+    )
+    rm_parser.add_argument(
+        "--list-id",
+        type=str,
+        help="ClickUp List ID in list_config.json identifying the target Excel file",
+    )
+    rm_parser.add_argument("--drive-item-id", type=str, help="OneDrive item ID of the Excel file")
+    rm_parser.add_argument(
+        "--user-email", type=str, help="Microsoft 365 User Email owning the OneDrive file"
+    )
+    rm_parser.add_argument(
+        "--sheet-name",
+        type=str,
+        default=None,
+        help="Worksheet name in Excel (defaults to list_config.json sheet_name or 'Tareas')",
+    )
+    rm_parser.add_argument(
+        "--config-file",
+        type=str,
+        help="Path to JSON/TXT file containing list_id to drive_item_id mappings",
+    )
+    rm_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview rows to delete, bridged dependencies, and new IDs without modifying Excel Online",
+    )
+    rm_parser.set_defaults(handler=_handle_remove_excel_tasks)

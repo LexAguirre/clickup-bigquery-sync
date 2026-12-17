@@ -6,8 +6,13 @@ BigQuery table naming, Gemini pricing, and CLI registration).
 from datetime import datetime, timedelta, timezone
 
 import main
+from modules.clickup.repository import ClickUpRepository
 from modules.config import get_gemini_model_pricing
-from modules.usage_logs.service import calculate_per_ticket_averages, get_usage_stats_service
+from modules.usage_logs.service import (
+    calculate_per_ticket_averages,
+    crud_usage_logs_service,
+    get_usage_stats_service,
+)
 from modules.utils import (
     calculate_status_progress,
     check_weekend_date,
@@ -81,10 +86,35 @@ def test_status_progress_preserves_blocked_advance() -> None:
 
 
 def test_gemini_model_pricing_rates() -> None:
-    flash = get_gemini_model_pricing("gemini-2.5-flash")
-    assert flash["input"] > 0 and flash["output"] > 0
-    lite = get_gemini_model_pricing("gemini-3.5-flash-lite")
-    assert lite["input"] <= flash["input"]
+    lite_35 = get_gemini_model_pricing("gemini-3.5-flash-lite")
+    assert lite_35 == {"input": 0.30, "output": 2.50}
+
+    lite_31 = get_gemini_model_pricing("gemini-3.1-flash-lite")
+    assert lite_31 == {"input": 0.25, "output": 1.50}
+
+    pro = get_gemini_model_pricing("gemini-2.5-pro")
+    assert lite_31["input"] < lite_35["input"] < pro["input"]
+
+
+def test_crud_recalculate_costs_service(monkeypatch) -> None:
+    calls = []
+
+    class FakeUsageRepo:
+        def get_distinct_models(self):
+            return ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+
+        def recalculate_costs_for_model(
+            self, model_name: str, input_rate_per_m: float, output_rate_per_m: float
+        ) -> int:
+            calls.append((model_name, input_rate_per_m, output_rate_per_m))
+            return 5
+
+    monkeypatch.setattr("modules.usage_logs.service.UsageLogsRepository", FakeUsageRepo)
+    crud_usage_logs_service(action="recalculate-costs")
+    assert calls == [
+        ("gemini-3.5-flash-lite", 0.30, 2.50),
+        ("gemini-3.1-flash-lite", 0.25, 1.50),
+    ]
 
 
 def test_per_ticket_usage_averages() -> None:
@@ -184,3 +214,59 @@ def test_pre_command_guard_decisions() -> None:
         evaluate_command(".venv/bin/python main.py crud-usage-logs --action read")["decision"]
         == "allow"
     )
+
+
+def test_clickup_get_tasks_in_list_includes_timl_and_full_pagination(monkeypatch) -> None:
+    """Tasks assigned to Sprints live in TIML (locations) and intermediate pages may have <100 items."""
+    captured_params = []
+
+    class FakeResp:
+        status_code = 200
+
+        def __init__(self, payload):
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    pages = [
+        FakeResp({"tasks": [{"id": "t1"}, {"id": "t2"}], "last_page": False}),
+        FakeResp({"tasks": [{"id": "t2"}, {"id": "t3"}], "last_page": True}),
+    ]
+
+    repo = ClickUpRepository(api_key="fake")
+
+    def fake_req(_method, _url, params=None, **_kwargs):
+        captured_params.append(params)
+        return pages[len(captured_params) - 1]
+
+    monkeypatch.setattr(repo, "_request_with_retry", fake_req)
+    tasks = repo.get_tasks_in_list("1600210000001089", request_delay=0)
+
+    assert [t["id"] for t in tasks] == ["t1", "t2", "t3"]
+    assert len(captured_params) == 2
+    assert captured_params[0]["include_timl"] == "true"
+    assert captured_params[0]["include_closed"] == "true"
+    assert captured_params[0]["subtasks"] == "true"
+
+
+def test_fetch_list_and_missing_tasks_recovers_moved_sprint_tasks(monkeypatch) -> None:
+    repo = ClickUpRepository(api_key="fake")
+    monkeypatch.setattr(
+        repo,
+        "get_tasks_in_list",
+        lambda *_a, **_kw: [{"id": "in_list", "status": {"status": "pendiente"}}],
+    )
+    monkeypatch.setattr(
+        repo,
+        "get_task_details",
+        lambda cid: (
+            {"id": cid, "status": {"status": "finalizado"}} if cid == "moved_sprint" else None
+        ),
+    )
+
+    resolved = repo.fetch_list_and_missing_tasks(
+        "1600210000001089", ["in_list", "moved_sprint", "deleted_404"]
+    )
+    assert set(resolved.keys()) == {"in_list", "moved_sprint"}
+    assert resolved["moved_sprint"]["status"]["status"] == "finalizado"

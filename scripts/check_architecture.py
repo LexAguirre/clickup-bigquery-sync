@@ -139,7 +139,7 @@ def check_module_layers(errors: list[str]) -> None:
         role = py_file.stem  # commands | service | repository | schemas | utils | ...
         imports = _extract_imports(py_file)
 
-        if role in {"repository", "schemas", "utils"}:
+        if role in {"repository", "schemas", "utils", "planner"}:
             for imp in imports:
                 if imp == "argparse" or imp.endswith(".commands") or imp.endswith(".service"):
                     errors.append(

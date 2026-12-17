@@ -44,8 +44,8 @@ def register_commands(subparsers: argparse._SubParsersAction) -> None:
         "--action",
         type=str,
         required=True,
-        choices=["create", "read", "update", "delete"],
-        help="CRUD action to perform",
+        choices=["create", "read", "update", "delete", "recalculate-costs"],
+        help="CRUD action to perform (use recalculate-costs to refresh historical USD costs)",
     )
     crud_parser.add_argument(
         "--log-id",

@@ -3,7 +3,10 @@ Microsoft Graph API Repository for OneDrive search and Excel Online workbook man
 """
 
 import io
+import time
+import warnings
 from typing import Any, Dict, List, Optional, Union
+from urllib.parse import quote
 
 import msal
 import pandas as pd
@@ -37,9 +40,14 @@ class MSGraphRepository:
         self.client_secret = client_secret or MS_CLIENT_SECRET
         self.user_email = user_email or MS_USER_EMAIL
         self.drive_item_id = drive_item_id or MS_DRIVE_ITEM_ID
+        self._cached_token: Optional[str] = None
+        self._session_id: Optional[str] = None
 
-    def get_access_token(self) -> str:
+    def get_access_token(self, force_refresh: bool = False) -> str:
         """Obtains an App-Only OAuth2 access token from Microsoft Entra ID."""
+        if self._cached_token and not force_refresh:
+            return self._cached_token
+
         if not self.tenant_id or not self.client_id or not self.client_secret:
             raise ValueError(ERR_MISSING_MS_GRAPH_CREDS)
 
@@ -51,15 +59,99 @@ class MSGraphRepository:
         )
         result = app.acquire_token_for_client(scopes=["https://graph.microsoft.com/.default"])
         if "access_token" in result:
-            return result["access_token"]
+            self._cached_token = result["access_token"]
+            return self._cached_token
         raise RuntimeError(f"Azure authentication error: {result.get('error_description')}")
 
-    def get_headers(self) -> Dict[str, str]:
+    def get_headers(self, include_session: bool = True) -> Dict[str, str]:
         token = self.get_access_token()
-        return {
+        headers = {
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
         }
+        if include_session and self._session_id:
+            headers["workbook-session-id"] = self._session_id
+        return headers
+
+    def _request_with_retry(
+        self,
+        method: str,
+        url: str,
+        include_session: bool = True,
+        max_retries: int = 4,
+        backoff_factor: float = 2.0,
+        **kwargs,
+    ) -> requests.Response:
+        """Executes an MS Graph HTTP request with retry on 401 token expiry and 423/429/5xx."""
+        delay = 1.5
+        last_resp: Optional[requests.Response] = None
+
+        for attempt in range(1, max_retries + 1):
+            headers = self.get_headers(include_session=include_session)
+            last_resp = requests.request(method, url, headers=headers, **kwargs)
+
+            if last_resp.status_code == 401 and attempt == 1:
+                self.get_access_token(force_refresh=True)
+                continue
+
+            if last_resp.status_code in {423, 429, 502, 503, 504} and attempt < max_retries:
+                retry_after = last_resp.headers.get("Retry-After")
+                sleep_s = float(retry_after) if retry_after else delay
+                print(
+                    f"⚠️ MS Graph status {last_resp.status_code}. Waiting {sleep_s:.1f}s "
+                    f"before retry ({attempt}/{max_retries})..."
+                )
+                time.sleep(sleep_s)
+                delay *= backoff_factor
+                continue
+
+            return last_resp
+
+        assert last_resp is not None
+        return last_resp
+
+    @staticmethod
+    def _escape_sheet_name(sheet_name: str) -> str:
+        return quote(sheet_name.replace("'", "''"), safe="")
+
+    def open_workbook_session(
+        self,
+        persist_changes: bool = True,
+        drive_item_id: Optional[str] = None,
+        user_email: Optional[str] = None,
+    ) -> Optional[str]:
+        """Opens a persistent Excel Online workbook session for faster, atomic multi-step edits."""
+        item_id = drive_item_id or self.drive_item_id
+        email = user_email or self.user_email
+        if not item_id or not email:
+            raise ValueError(ERR_MISSING_MS_DRIVE_OR_EMAIL)
+
+        url = f"https://graph.microsoft.com/v1.0/users/{email}/drive/items/{item_id}/workbook/createSession"
+        resp = self._request_with_retry(
+            "POST", url, include_session=False, json={"persistChanges": persist_changes}
+        )
+        if resp.status_code in {200, 201}:
+            self._session_id = resp.json().get("id")
+            return self._session_id
+        self._session_id = None
+        return None
+
+    def close_workbook_session(
+        self,
+        drive_item_id: Optional[str] = None,
+        user_email: Optional[str] = None,
+    ) -> None:
+        """Closes an active Excel Online workbook session if open."""
+        if not self._session_id:
+            return
+        item_id = drive_item_id or self.drive_item_id
+        email = user_email or self.user_email
+        try:
+            if item_id and email:
+                url = f"https://graph.microsoft.com/v1.0/users/{email}/drive/items/{item_id}/workbook/closeSession"
+                self._request_with_retry("POST", url, include_session=True, json={})
+        finally:
+            self._session_id = None
 
     def search_excel_by_name(
         self, file_name: str, user_email: Optional[str] = None
@@ -72,7 +164,7 @@ class MSGraphRepository:
         search_url = (
             f"https://graph.microsoft.com/v1.0/users/{email}/drive/root/search(q='{file_name}')"
         )
-        response = requests.get(search_url, headers=self.get_headers())
+        response = self._request_with_retry("GET", search_url, include_session=False)
         found_xlsx_files: List[Dict[str, Any]] = []
 
         if response.status_code == 200:
@@ -107,9 +199,15 @@ class MSGraphRepository:
         download_url = (
             f"https://graph.microsoft.com/v1.0/users/{email}/drive/items/{item_id}/content"
         )
-        response = requests.get(download_url, headers=self.get_headers())
+        response = self._request_with_retry("GET", download_url, include_session=False)
         if response.status_code == 200:
-            return pd.read_excel(io.BytesIO(response.content), sheet_name=sheet_name, header=1)
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore",
+                    message="Data Validation extension is not supported",
+                    category=UserWarning,
+                )
+                return pd.read_excel(io.BytesIO(response.content), sheet_name=sheet_name, header=1)
         raise RuntimeError(
             f"Error downloading OneDrive file [{response.status_code}]: {response.text}"
         )
@@ -132,10 +230,69 @@ class MSGraphRepository:
         col_ref = (
             col_index_to_letter(col_letter) if isinstance(col_letter, int) else str(col_letter)
         )
+        sheet_ref = self._escape_sheet_name(sheet_name)
         url = (
             f"https://graph.microsoft.com/v1.0/users/{email}/drive/items/{item_id}"
-            f"/workbook/worksheets('{sheet_name}')/range(address='{col_ref}{row_index}')"
+            f"/workbook/worksheets('{sheet_ref}')/range(address='{col_ref}{row_index}')"
         )
         payload = {"values": [[value]]}
-        response = requests.patch(url, headers=self.get_headers(), json=payload)
+        response = self._request_with_retry("PATCH", url, json=payload)
         return response.status_code == 200
+
+    def update_excel_range(
+        self,
+        start_cell: str,
+        end_cell: str,
+        values: List[List[Any]],
+        sheet_name: str = DEFAULT_EXCEL_SHEET,
+        drive_item_id: Optional[str] = None,
+        user_email: Optional[str] = None,
+    ) -> bool:
+        """Updates a rectangular cell range in a single PATCH call (e.g., 'D3:D220')."""
+        item_id = drive_item_id or self.drive_item_id
+        email = user_email or self.user_email
+        if not item_id or not email:
+            raise ValueError(ERR_MISSING_MS_DRIVE_OR_EMAIL)
+
+        sheet_ref = self._escape_sheet_name(sheet_name)
+        address = f"{start_cell}:{end_cell}" if start_cell != end_cell else start_cell
+        url = (
+            f"https://graph.microsoft.com/v1.0/users/{email}/drive/items/{item_id}"
+            f"/workbook/worksheets('{sheet_ref}')/range(address='{address}')"
+        )
+        response = self._request_with_retry("PATCH", url, json={"values": values})
+        if response.status_code == 200:
+            return True
+        print(f"❌ Error updating range '{address}' [{response.status_code}]: {response.text}")
+        return False
+
+    def delete_excel_row_range(
+        self,
+        start_row: int,
+        end_row: int,
+        sheet_name: str = DEFAULT_EXCEL_SHEET,
+        drive_item_id: Optional[str] = None,
+        user_email: Optional[str] = None,
+    ) -> bool:
+        """
+        Deletes full worksheet row(s) (e.g., '36:36' or '57:58') shifting remaining rows Up,
+        preserving all Excel formulas, styling, and structure.
+        """
+        item_id = drive_item_id or self.drive_item_id
+        email = user_email or self.user_email
+        if not item_id or not email:
+            raise ValueError(ERR_MISSING_MS_DRIVE_OR_EMAIL)
+
+        sheet_ref = self._escape_sheet_name(sheet_name)
+        row_address = f"{start_row}:{end_row}"
+        url = (
+            f"https://graph.microsoft.com/v1.0/users/{email}/drive/items/{item_id}"
+            f"/workbook/worksheets('{sheet_ref}')/range(address='{row_address}')/delete"
+        )
+        response = self._request_with_retry("POST", url, json={"shift": "Up"})
+        if response.status_code in {200, 204}:
+            return True
+        print(
+            f"❌ Error deleting row range '{row_address}' [{response.status_code}]: {response.text}"
+        )
+        return False

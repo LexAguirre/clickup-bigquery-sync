@@ -91,6 +91,7 @@ Below is the summary of all available CLI subcommands in `main.py`:
 | `crud-usage-logs` | Full CRUD operations for Gemini AI process usage and cost metrics logged in BigQuery (`gemini_process_usage_logs`). |
 | `usage-stats` | Queries and aggregates token usage, API calls, and USD cost statistics from BigQuery with grouping and date filters. |
 | `sync-clickup-to-excel` | Reads ClickUp tasks and updates status, assignees, time estimates, tags, and progress (`% AVANCE`) in Excel. |
+| `remove-excel-tasks` | Removes tasks by Column A `ID` from Excel Online without breaking formulas, bridges transitive dependencies (`'-`, `'1`, `'13 15 16`), and renumbers remaining IDs sequentially. |
 | `create-tasks-from-excel` | Generates new user stories in ClickUp via Gemini AI from unlinked Excel rows, links dependencies, and records `CLICKUP ID`. |
 | `update-tasks-from-excel` | Updates existing ClickUp task descriptions for rows marked with `NEEDS UPDATE` = `TRUE`. |
 | `upload-gcs` | Uploads local files with sanitized names to Google Cloud Storage (`pm_clickup_data`). |
@@ -171,6 +172,9 @@ python main.py crud-usage-logs --action update --log-id <LOG_ID> --process-name 
 
 # DELETE: Remove a log record by --log-id
 python main.py crud-usage-logs --action delete --log-id <LOG_ID>
+
+# RECALCULATE-COSTS: Refresh historical USD costs in BigQuery using current GEMINI_MODEL_PRICING rates
+python main.py crud-usage-logs --action recalculate-costs
 ```
 
 #### 6e. Token Usage & Cost Statistics (`usage-stats`)
@@ -192,6 +196,16 @@ python main.py usage-stats --model-name gemini-3.5-flash-lite --start-date 2026-
 Syncs ClickUp board progress back into your Excel Online spreadsheet:
 ```bash
 python main.py sync-clickup-to-excel --config-file list_config.json
+```
+
+#### 7b. Remove Tasks from Excel Schedule (`remove-excel-tasks`)
+Deletes rows matching Column A `ID` values directly in Excel Online (`shift: Up`, preserving all worksheet formulas and styling), automatically reconnects predecessor chains across deleted tasks (`'-`, `'1`, `'13 15 16`), and renumbers surviving `ID`s sequentially with zero gaps:
+```bash
+# Preview deletions, bridged dependencies, and renumbering without modifying Excel Online
+python main.py remove-excel-tasks --ids "34, 56, 78, 90, 284" --list-id 549854957 --dry-run
+
+# Execute task removal and renumbering in Excel Online
+python main.py remove-excel-tasks --ids "34, 56, 78, 90, 284" --list-id 549854957
 ```
 
 #### 8. Create User Stories with Gemini AI (`create-tasks-from-excel`)
@@ -260,9 +274,10 @@ clickup-bigquery-sync/
 │   │   ├── repository.py               # Parameterized BigQuery CRUD & aggregation queries for gemini_process_usage_logs
 │   │   └── service.py                  # CRUD & statistical aggregation business logic
 │   ├── xlsx_management/                # Excel Online / OneDrive (Microsoft Graph API) & Sync
-│   │   ├── commands.py                 # CLI: search-excel, sync-excel-to-clickup, sync-clickup-to-excel
-│   │   ├── repository.py               # MSAL auth, OneDrive search, workbook cell read/write
-│   │   ├── service.py                  # Bidirectional Excel <-> ClickUp synchronization
+│   │   ├── commands.py                 # CLI: search-excel, sync-excel-to-clickup, sync-clickup-to-excel, remove-excel-tasks
+│   │   ├── planner.py                  # Transitive dependency bridging & contiguous ID renumbering planner
+│   │   ├── repository.py               # MSAL auth, sessions, row deletion, batch range read/write
+│   │   ├── service.py                  # Bidirectional Excel <-> ClickUp sync & structural task removal
 │   │   └── utils.py                    # Column letter math, hours/ms conversions, row parsers
 │   ├── config.py                       # Environment variables and list_config.json loader
 │   ├── constants.py                    # Status maps, progress percentages, model pricing tables

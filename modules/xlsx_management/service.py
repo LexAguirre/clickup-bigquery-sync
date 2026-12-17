@@ -17,6 +17,7 @@ from modules.utils import (
     excel_date_to_clickup_ms,
     map_clickup_status_to_excel,
 )
+from modules.xlsx_management.planner import build_task_removal_plan, parse_task_ids_arg
 from modules.xlsx_management.repository import MSGraphRepository
 from modules.xlsx_management.utils import (
     clickup_ms_to_excel_hours,
@@ -53,15 +54,12 @@ def sync_clickup_list_to_excel(
     drive_item_id: Optional[str] = None,
     user_email: Optional[str] = None,
     sheet_name: str = DEFAULT_EXCEL_SHEET,
+    clickup_repo: Optional[ClickUpRepository] = None,
 ) -> None:
     """
     Updates Excel Online rows matched by 'CLICKUP ID' with ClickUp task status,
     % avance, assignees, estimated hours, and tags.
     """
-    if not raw_tasks:
-        print(f"⚠️ No tasks found to update Excel for list {list_id}.")
-        return
-
     print(f"\n--- Syncing ClickUp Tasks -> Excel Online (List ID: {list_id}) ---")
     try:
         if not drive_item_id or not user_email:
@@ -108,6 +106,18 @@ def sync_clickup_list_to_excel(
 
     print(f"📋 Found {len(excel_map)} task link(s) in Excel sheet '{sheet_name}'.")
 
+    # Recover any linked tasks moved to Sprints/other lists or archived so closed/finalizado tasks are never skipped
+    tasks_by_id: Dict[str, Dict[str, Any]] = {
+        str(t.get("id", "")).strip(): t for t in raw_tasks if str(t.get("id", "")).strip()
+    }
+    missing_linked_ids = [cid for cid in excel_map if cid not in tasks_by_id]
+    if missing_linked_ids:
+        cu_repo = clickup_repo or ClickUpRepository()
+        for cid in missing_linked_ids:
+            detail = cu_repo.get_task_details(cid)
+            if detail and detail.get("id"):
+                tasks_by_id[str(detail["id"]).strip()] = detail
+
     col_status = col_letters.get("ESTATUS")
     col_avance = (
         col_letters.get("% AVANCE") or col_letters.get("%AVANCE") or col_letters.get("AVANCE")
@@ -118,12 +128,10 @@ def sync_clickup_list_to_excel(
     col_tags = col_letters.get("TAGS")
 
     updated_count = 0
-    for task in raw_tasks:
-        tid = str(task.get("id", "")).strip()
-        if not tid or tid not in excel_map:
+    for tid, (excel_row_index, current_row) in excel_map.items():
+        task = tasks_by_id.get(tid)
+        if not task:
             continue
-
-        excel_row_index, current_row = excel_map[tid]
 
         status_obj = task.get("status", {})
         status_name = (
@@ -200,6 +208,7 @@ def sync_clickup_to_excel_service(
                 drive_item_id=target_drive_id,
                 user_email=target_email,
                 sheet_name=target_sheet,
+                clickup_repo=clickup_repo,
             )
         else:
             print(f"⚠️ No drive_item_id configured for list {list_id}. Skipping.")
@@ -332,3 +341,216 @@ def sync_excel_to_clickup_service(
         if idx < len(list_ids) and inter_list_delay > 0:
             print(f"⏱️ Sleeping for {inter_list_delay:.1f} seconds before next list...")
             time.sleep(inter_list_delay)
+
+
+def _resolve_single_excel_target(
+    list_id: Optional[str] = None,
+    drive_item_id: Optional[str] = None,
+    user_email: Optional[str] = None,
+    sheet_name: Optional[str] = None,
+    config_file: Optional[str] = None,
+) -> Optional[Dict[str, str]]:
+    """Resolves a single unambiguous Excel Online target from CLI args or list_config.json."""
+    if drive_item_id:
+        email = user_email
+        if not email:
+            mappings = load_list_mappings(config_file, active_only=False)
+            match = next(
+                (m for m in mappings if m.get("drive_item_id") == drive_item_id),
+                mappings[0] if mappings else {},
+            )
+            email = match.get("user_email")
+        return {
+            "drive_item_id": drive_item_id,
+            "user_email": email or "",
+            "sheet_name": sheet_name or DEFAULT_EXCEL_SHEET,
+            "label": f"Drive Item {drive_item_id}",
+        }
+
+    if list_id:
+        cfg_map = get_config_mappings(config_file)
+        cfg = cfg_map.get(str(list_id).strip())
+        if not cfg or not cfg.get("drive_item_id"):
+            print(f"❌ List ID '{list_id}' not found (or missing drive_item_id) in configuration.")
+            return None
+        return {
+            "drive_item_id": cfg["drive_item_id"],
+            "user_email": user_email or cfg.get("user_email", ""),
+            "sheet_name": sheet_name or cfg.get("sheet_name") or DEFAULT_EXCEL_SHEET,
+            "label": f"{cfg.get('excel_file_name') or cfg.get('list_name') or list_id} (List {list_id})",
+        }
+
+    active_mappings = load_list_mappings(config_file, active_only=True)
+    if len(active_mappings) == 1:
+        cfg = active_mappings[0]
+        return {
+            "drive_item_id": cfg.get("drive_item_id", ""),
+            "user_email": user_email or cfg.get("user_email", ""),
+            "sheet_name": sheet_name or cfg.get("sheet_name") or DEFAULT_EXCEL_SHEET,
+            "label": f"{cfg.get('excel_file_name') or cfg.get('list_name') or cfg.get('list_id')}",
+        }
+
+    if len(active_mappings) > 1:
+        print(
+            "❌ Multiple active lists exist in list_config.json. "
+            "Specify '--list-id' or '--drive-item-id' so tasks are removed from the intended Excel file:"
+        )
+        for item in active_mappings:
+            print(
+                f"   • --list-id {item.get('list_id')}  "
+                f"({item.get('excel_file_name') or item.get('list_name') or 'Unnamed'})"
+            )
+        return None
+
+    return {
+        "drive_item_id": "",
+        "user_email": user_email or "",
+        "sheet_name": sheet_name or DEFAULT_EXCEL_SHEET,
+        "label": "Default .env Excel target",
+    }
+
+
+def remove_excel_tasks_service(
+    raw_task_ids: str,
+    list_id: Optional[str] = None,
+    drive_item_id: Optional[str] = None,
+    user_email: Optional[str] = None,
+    sheet_name: Optional[str] = None,
+    config_file: Optional[str] = None,
+    dry_run: bool = False,
+) -> None:
+    """
+    Removes task rows by Column 'ID' from Excel Online without breaking formulas/structure,
+    bridges transitive dependencies ('-, '1, '13 15 16), and renumbers remaining IDs sequentially.
+    """
+    try:
+        ids_to_remove = parse_task_ids_arg(raw_task_ids)
+    except ValueError as err:
+        print(f"❌ {err}")
+        return
+
+    target = _resolve_single_excel_target(
+        list_id=list_id,
+        drive_item_id=drive_item_id,
+        user_email=user_email,
+        sheet_name=sheet_name,
+        config_file=config_file,
+    )
+    if not target:
+        return
+
+    target_sheet = target["sheet_name"]
+    print(
+        f"\n🗑️  Preparing to remove {len(ids_to_remove)} task ID(s) from: {target['label']} [Sheet: '{target_sheet}']"
+    )
+
+    ms_repo = MSGraphRepository(
+        user_email=target["user_email"] or None,
+        drive_item_id=target["drive_item_id"] or None,
+    )
+
+    try:
+        excel_df = ms_repo.download_excel_dataframe(sheet_name=target_sheet)
+    except Exception as err:
+        print(f"❌ Failed to load Excel Online worksheet '{target_sheet}': {err}")
+        return
+
+    if excel_df.empty:
+        print(f"⚠️ Excel sheet '{target_sheet}' is empty.")
+        return
+
+    id_col_name = None
+    id_col_letter = None
+    dep_col_name = None
+    dep_col_letter = None
+
+    for idx_col, col in enumerate(excel_df.columns, start=1):
+        clean_c = str(col).strip().upper()
+        if clean_c == "ID" and id_col_name is None:
+            id_col_name = col
+            id_col_letter = col_index_to_letter(idx_col)
+        elif clean_c in {"DEPENDENCIAS", "DEPENDENCIA"} and dep_col_name is None:
+            dep_col_name = col
+            dep_col_letter = col_index_to_letter(idx_col)
+
+    if not id_col_name or not id_col_letter or not dep_col_name or not dep_col_letter:
+        print("❌ Required columns 'ID' and/or 'DEPENDENCIAS' were not found in worksheet headers.")
+        return
+
+    try:
+        plan = build_task_removal_plan(
+            df=excel_df,
+            ids_to_remove_list=ids_to_remove,
+            id_col_letter=id_col_letter,
+            dep_col_letter=dep_col_letter,
+            id_col_name=id_col_name,
+            dep_col_name=dep_col_name,
+        )
+    except ValueError as err:
+        print(f"❌ Aborted before modifying Excel: {err}")
+        return
+
+    print(f"\n📋 Tasks scheduled for removal ({len(plan.removed_tasks)}):")
+    for rm in plan.removed_tasks:
+        cu_note = f" | ClickUp ID: {rm.clickup_id}" if rm.clickup_id else ""
+        print(f"   • ID {rm.old_id:<4} (Excel Row {rm.excel_row:<4}) -> {rm.title}{cu_note}")
+
+    print(
+        f"\n🔗 Dependency & ID renumbering summary:\n"
+        f"   • Surviving tasks: {plan.surviving_count} (renumbered sequentially 1..{plan.surviving_count})\n"
+        f"   • IDs shifted:     {plan.renumbered_count}\n"
+        f"   • Dependencies updated: {len(plan.bridged_changes)}"
+    )
+    for chg in plan.bridged_changes[:15]:
+        print(
+            f"     └ Task {chg.old_id} ➡️ {chg.new_id}: "
+            f"DEPENDENCIAS {chg.old_deps_formatted} ➡️ {chg.new_deps_formatted}"
+        )
+    if len(plan.bridged_changes) > 15:
+        print(f"     └ ... and {len(plan.bridged_changes) - 15} more updated dependency row(s).")
+
+    if dry_run:
+        print("\n🧪 DRY RUN complete: No rows or cells were modified in Excel Online.")
+        return
+
+    ms_repo.open_workbook_session(persist_changes=True)
+    try:
+        print(
+            "\n🚀 Step 1/2: Deleting Excel rows bottom-to-top (preserving sheet structure & formulas)..."
+        )
+        for start_row, end_row in plan.delete_row_ranges_desc:
+            label = f"Row {start_row}" if start_row == end_row else f"Rows {start_row}:{end_row}"
+            if not ms_repo.delete_excel_row_range(start_row, end_row, sheet_name=target_sheet):
+                raise RuntimeError(
+                    f"Failed deleting {label}. Stopping immediately to prevent row-offset misalignment."
+                )
+            print(f"   ✅ Deleted {label} (shift Up)")
+
+        print("🚀 Step 2/2: Updating sequential IDs and formatted DEPENDENCIAS...")
+        for patch in plan.range_patches:
+            id_start = f"{plan.id_col_letter}{patch.start_row}"
+            id_end = f"{plan.id_col_letter}{patch.end_row}"
+            if not ms_repo.update_excel_range(
+                id_start, id_end, patch.id_values, sheet_name=target_sheet
+            ):
+                raise RuntimeError(f"Failed updating ID range {id_start}:{id_end}.")
+
+            dep_start = f"{plan.dep_col_letter}{patch.start_row}"
+            dep_end = f"{plan.dep_col_letter}{patch.end_row}"
+            if not ms_repo.update_excel_range(
+                dep_start, dep_end, patch.dep_values, sheet_name=target_sheet
+            ):
+                raise RuntimeError(f"Failed updating DEPENDENCIAS range {dep_start}:{dep_end}.")
+
+            print(
+                f"   ✅ Updated IDs ({id_start}:{id_end}) and DEPENDENCIAS ({dep_start}:{dep_end})"
+            )
+
+        print(
+            f"\n✨ Successfully removed {len(plan.removed_tasks)} task(s) and renumbered "
+            f"1..{plan.surviving_count} without breaking workbook structure."
+        )
+    except Exception as err:
+        print(f"\n❌ Execution error during Excel update: {err}")
+    finally:
+        ms_repo.close_workbook_session()

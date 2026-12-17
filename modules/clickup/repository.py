@@ -3,7 +3,7 @@ ClickUp HTTP API Repository with exponential backoff rate-limit handling.
 """
 
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 import requests
 
@@ -158,11 +158,16 @@ class ClickUpRepository:
         list_id: str,
         include_subtasks: bool = True,
         include_closed: bool = True,
+        include_timl: bool = True,
         request_delay: float = 0.2,
     ) -> List[Dict[str, Any]]:
-        """Retrieves all tasks (including subtasks and closed tasks) with pagination."""
+        """
+        Retrieves all tasks in a list with pagination, including subtasks, closed/finalizado tasks,
+        and Tasks in Multiple Lists (TIML, e.g. tasks added to Sprints).
+        """
         url = f"{CLICKUP_BASE_URL}/list/{list_id}/task"
         all_tasks: List[Dict[str, Any]] = []
+        seen_ids: set[str] = set()
         page = 0
 
         while True:
@@ -170,6 +175,7 @@ class ClickUpRepository:
                 "page": page,
                 "subtasks": "true" if include_subtasks else "false",
                 "include_closed": "true" if include_closed else "false",
+                "include_timl": "true" if include_timl else "false",
             }
             response = self._request_with_retry("GET", url, params=params)
             if not response or response.status_code != 200:
@@ -180,9 +186,13 @@ class ClickUpRepository:
             if not tasks:
                 break
 
-            all_tasks.extend(tasks)
+            for task in tasks:
+                tid = str(task.get("id", "")).strip()
+                if tid and tid not in seen_ids:
+                    seen_ids.add(tid)
+                    all_tasks.append(task)
 
-            if data.get("last_page", False) or len(tasks) < 100:
+            if data.get("last_page", True):
                 break
             page += 1
 
@@ -190,6 +200,30 @@ class ClickUpRepository:
                 time.sleep(request_delay)
 
         return all_tasks
+
+    def fetch_list_and_missing_tasks(
+        self, list_id: str, expected_task_ids: Iterable[str]
+    ) -> Dict[str, Dict[str, Any]]:
+        """
+        Fetches all tasks in a list (including closed & Sprint TIML tasks) and falls back to
+        GET /task/{id} for any expected IDs moved to another Sprint/List or archived.
+        """
+        raw_tasks = self.get_tasks_in_list(
+            list_id, include_subtasks=True, include_closed=True, include_timl=True
+        )
+        task_map: Dict[str, Dict[str, Any]] = {
+            str(t.get("id")).strip(): t for t in raw_tasks if t.get("id")
+        }
+
+        for raw_cid in expected_task_ids:
+            cid = str(raw_cid or "").strip()
+            if not cid or cid.lower() == "nan" or cid in task_map:
+                continue
+            detail = self.get_task_details(cid)
+            if detail and detail.get("id"):
+                task_map[str(detail["id"]).strip()] = detail
+
+        return task_map
 
     def get_task_details(self, task_id: str) -> Optional[Dict[str, Any]]:
         response = self._request_with_retry("GET", f"{CLICKUP_BASE_URL}/task/{task_id}")

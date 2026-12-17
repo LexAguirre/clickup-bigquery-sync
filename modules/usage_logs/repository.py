@@ -250,3 +250,49 @@ class UsageLogsRepository:
             "breakdown": group_results,
             "group_by": group_by,
         }
+
+    def get_distinct_models(self) -> List[str]:
+        """Returns distinct non-null model_name values recorded in gemini_process_usage_logs."""
+        self._ensure_table()
+        query = (
+            f"SELECT DISTINCT model_name FROM {self._full_table_name} WHERE model_name IS NOT NULL"
+        )
+        query_job = self.bq_repo.client.query(query)
+        return [str(row["model_name"]).strip() for row in query_job.result() if row["model_name"]]
+
+    def recalculate_costs_for_model(
+        self, model_name: str, input_rate_per_m: float, output_rate_per_m: float
+    ) -> int:
+        """Recalculates context_cost, output_cost, and total_cost for all rows of a given model."""
+        self._ensure_table()
+        dml_query = f"""
+            UPDATE {self._full_table_name}
+            SET
+                context_cost = ROUND((context_tokens / 1000000.0) * @in_rate, 6),
+                output_cost = ROUND((output_tokens / 1000000.0) * @out_rate, 6),
+                total_cost = ROUND(
+                    ((context_tokens / 1000000.0) * @in_rate)
+                    + ((output_tokens / 1000000.0) * @out_rate),
+                    6
+                )
+            WHERE model_name = @model_name
+        """
+        job_config = bigquery.QueryJobConfig(
+            query_parameters=[
+                bigquery.ScalarQueryParameter("model_name", "STRING", model_name),
+                bigquery.ScalarQueryParameter("in_rate", "FLOAT64", float(input_rate_per_m)),
+                bigquery.ScalarQueryParameter("out_rate", "FLOAT64", float(output_rate_per_m)),
+            ]
+        )
+        try:
+            query_job = self.bq_repo.client.query(dml_query, job_config=job_config)
+            query_job.result()
+            return int(query_job.num_dml_affected_rows or 0)
+        except BadRequest as err:
+            if "streaming buffer" in str(err).lower():
+                print(
+                    f"⚠️ Cannot recalculate rows for model '{model_name}' right now: "
+                    "one or more rows are still in BigQuery's 30–90 min streaming buffer."
+                )
+                return 0
+            raise err

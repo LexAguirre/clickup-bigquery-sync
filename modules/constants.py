@@ -72,15 +72,16 @@ STATUS_PROGRESS_MAP: Dict[str, float] = {
 
 # Gemini AI Pricing Rates per 1,000,000 Tokens (USD)
 GEMINI_MODEL_PRICING: Dict[str, Dict[str, float]] = {
-    "gemini-2.5-flash": {"input": 0.075, "output": 0.30},
-    "gemini-2.5-flash-lite": {"input": 0.0375, "output": 0.15},
-    "gemini-2.5-pro": {"input": 1.25, "output": 5.00},
+    "gemini-3.5-flash-lite": {"input": 0.30, "output": 2.50},
+    "gemini-3.1-flash-lite": {"input": 0.25, "output": 1.50},
+    "gemini-3.5-flash": {"input": 0.30, "output": 2.50},
+    "gemini-3.8-flash": {"input": 0.30, "output": 2.50},
+    "gemini-2.5-flash": {"input": 0.30, "output": 2.50},
+    "gemini-2.5-flash-lite": {"input": 0.10, "output": 0.40},
+    "gemini-2.5-pro": {"input": 1.25, "output": 10.00},
     "gemini-1.5-flash": {"input": 0.075, "output": 0.30},
     "gemini-1.5-flash-8b": {"input": 0.0375, "output": 0.15},
     "gemini-1.5-pro": {"input": 1.25, "output": 5.00},
-    "gemini-3.5-flash": {"input": 0.075, "output": 0.30},
-    "gemini-3.5-flash-lite": {"input": 0.0375, "output": 0.15},
-    "gemini-3.8-flash": {"input": 0.075, "output": 0.30},
 }
 
 DEFAULT_GCS_BUCKET: str = "pm_clickup_data"

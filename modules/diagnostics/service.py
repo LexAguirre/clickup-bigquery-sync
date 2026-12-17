@@ -111,12 +111,15 @@ def compare_dates_service(
             )
             continue
 
-        raw_tasks = clickup_repo.get_tasks_in_list(list_id)
-        if not raw_tasks:
+        excel_cids = [
+            str(r.get(clickup_id_col, "")).strip()
+            for _, r in excel_df.iterrows()
+            if str(r.get(clickup_id_col, "")).strip().lower() not in {"", "nan"}
+        ]
+        clickup_task_map = clickup_repo.fetch_list_and_missing_tasks(list_id, excel_cids)
+        if not clickup_task_map:
             print(f"⚠️ No tasks found in ClickUp for list {list_id}.")
             continue
-
-        clickup_task_map = {str(t.get("id")).strip(): t for t in raw_tasks if t.get("id")}
 
         matched_count = 0
         mismatched_count = 0
@@ -260,10 +263,12 @@ def verify_clickup_ids_service(
             )
             continue
 
-        raw_tasks = clickup_repo.get_tasks_in_list(list_id)
-        clickup_task_map = (
-            {str(t.get("id")).strip(): t for t in raw_tasks if t.get("id")} if raw_tasks else {}
-        )
+        excel_cids = [
+            str(r.get(clickup_id_col, "")).strip()
+            for _, r in excel_df.iterrows()
+            if str(r.get(clickup_id_col, "")).strip().lower() not in {"", "nan"}
+        ]
+        clickup_task_map = clickup_repo.fetch_list_and_missing_tasks(list_id, excel_cids)
 
         missing_count = 0
         total_checked = 0

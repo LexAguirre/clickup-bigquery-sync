@@ -30,7 +30,7 @@ Strict downward dependency flow: `main.py` ➔ `commands.py` ➔ `service.py` �
 - `instructions/*.txt`: Runtime system prompts sent to Gemini AI (business templates, not coding-agent configs).
 
 ## 3. Critical Universal Invariants
-1. **Production Mutation Gate:** Never execute live mutating subcommands (`sync-excel-to-clickup`, `sync-clickup-to-excel`, `create-tasks-from-excel`, `update-tasks-from-excel`, `clean-gcs-bucket`, `create-list`, `upload-gcs`, or `crud-usage-logs --action create|update|delete`) without explicit user approval; pass `--limit` whenever supported.
+1. **Production Mutation Gate:** Never execute live mutating subcommands (`sync-excel-to-clickup`, `sync-clickup-to-excel`, `remove-excel-tasks`, `create-tasks-from-excel`, `update-tasks-from-excel`, `clean-gcs-bucket`, `create-list`, `upload-gcs`, or `crud-usage-logs --action create|update|delete`) without explicit user approval; pass `--limit` or `--dry-run` whenever supported.
 2. **Secrets & Local Mapping Hygiene:** Never commit or force-add `.env` or `list_config.json` (contains real OneDrive IDs and corporate emails). Use `.env.example` for new variables.
 3. **UTC Noon Date Anchor:** Outbound Excel -> ClickUp dates MUST use `excel_date_to_clickup_ms` (`12:00:00 UTC`) so `UTC-6` never shifts dates backward by 1 day.
 4. **Excel Row Offset:** `MSGraphRepository.download_excel_dataframe` reads with `header=1` (Excel Row 2); DataFrame index `idx` ALWAYS maps to Excel Online row `idx + 3`.

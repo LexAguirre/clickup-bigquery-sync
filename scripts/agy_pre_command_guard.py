@@ -15,6 +15,7 @@ import sys
 MUTATING_SUBCOMMANDS = (
     "sync-excel-to-clickup",
     "sync-clickup-to-excel",
+    "remove-excel-tasks",
     "sync-dataframe",
     "sync-datastore",
     "create-tasks-from-excel",
@@ -37,8 +38,8 @@ def evaluate_command(cmd: str) -> dict[str, str]:
             "reason": "Blocked forced git staging of sensitive file (.env or list_config.json).",
         }
 
-    # Read-only --help / -h invocations are always safe
-    if re.search(r"(?:^|\s)(?:-h|--help)(?:\s|$)", cmd):
+    # Read-only --help / -h or --dry-run invocations are always safe
+    if re.search(r"(?:^|\s)(?:-h|--help|--dry-run)(?:\s|$)", cmd):
         return {"decision": "allow"}
 
     if "main.py" in cmd:
@@ -50,7 +51,7 @@ def evaluate_command(cmd: str) -> dict[str, str]:
                 }
 
         if re.search(r"\bcrud-usage-logs\b", cmd) and re.search(
-            r"--action\s+(?:create|update|delete)\b", cmd
+            r"--action\s+(?:create|update|delete|recalculate-costs)\b", cmd
         ):
             return {
                 "decision": "ask",

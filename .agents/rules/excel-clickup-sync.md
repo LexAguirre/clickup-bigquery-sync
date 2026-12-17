@@ -21,6 +21,10 @@ description: "Apply whenever reading, writing, or debugging Excel Online (MS Gra
    - Use `STATUS_MAP_EXCEL_TO_CLICKUP`, `STATUS_MAP_CLICKUP_TO_EXCEL`, and `calculate_status_progress()`.
    - When a task is `BLOQUEADO` or `STOPPER D&A`, `calculate_status_progress()` preserves the existing Excel `% AVANCE` instead of resetting progress to `0.0`.
 
-5. **ClickUp API Rate Limits & Deferred Dependencies:**
+5. **ClickUp API Rate Limits, Sprints (`include_timl`), & Deferred Dependencies:**
    - All ClickUp HTTP calls MUST go through `ClickUpRepository._request_with_retry()` (honors `Retry-After` and exponential backoff on HTTP `429`).
+   - When tasks are assigned to ClickUp Sprints, the Sprint becomes their primary `list` and the project list moves to `locations` (Tasks in Multiple Lists). `get_tasks_in_list()` MUST pass `include_timl="true"` and `include_closed="true"`, paginate strictly until `last_page=True`, and fall back to `get_task_details(id)` for moved/archived tasks so `FINALIZADO` tasks are never skipped.
    - When creating tasks from Excel (`DEPENDENCIAS`), if a blocking Excel `ID` has not been created yet in the current pass, append it to `deferred_dependencies` and link it in the second pass after the row loop completes.
+
+6. **Excel Row Removal & Dependency Formatting (`remove-excel-tasks`):**
+   - Never overwrite the workbook with `df.to_excel()` (destroys CPM/Gantt formulas). Delete rows via MS Graph `range(address='{start}:{end}')/delete` (`shift: "Up"`) in **strictly descending row order** (`bottom -> top`), then patch `ID` (`1..M`) and `DEPENDENCIAS` using leading apostrophe text formatting: `'-` (none), `'1` (single), `'13 15 16` (space-separated multiple).
