@@ -16,6 +16,8 @@ MUTATING_SUBCOMMANDS = (
     "sync-excel-to-clickup",
     "sync-clickup-to-excel",
     "remove-excel-tasks",
+    "sync-clickup-to-forgejo",
+    "sync-forgejo-to-clickup",
     "sync-dataframe",
     "sync-datastore",
     "create-tasks-from-excel",

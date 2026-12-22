@@ -15,6 +15,8 @@ from modules.clickup.repository import ClickUpRepository
 from modules.config import load_list_mappings
 from modules.constants import DEFAULT_EXCEL_SHEET, STATUS_MAP_EXCEL_TO_CLICKUP
 from modules.error_messages import ERR_NO_ACTIVE_LISTS
+from modules.forgejo.repository import ForgejoRepository
+from modules.forgejo.service import create_single_forgejo_issue_for_task
 from modules.regex_constants import NUMERIC_DEPENDENCY_IDS_PATTERN
 from modules.utils import excel_date_to_clickup_ms
 from modules.xlsx_management.repository import MSGraphRepository
@@ -37,6 +39,7 @@ def create_tasks_from_excel_service(
     model_name: Optional[str] = None,
     config_file: Optional[str] = None,
     no_ai: bool = False,
+    create_forgejo_issues: bool = False,
 ) -> None:
     """
     Reads unlinked rows from Excel Online, generates task descriptions via Gemini AI (unless --no-ai),
@@ -66,6 +69,9 @@ def create_tasks_from_excel_service(
     print(f"\n--- Mode: Creating Tasks Excel ➡️ ClickUp ({len(targets)} List(s)) ---")
 
     clickup_repo = ClickUpRepository()
+    fg_repo = ForgejoRepository() if create_forgejo_issues else None
+    fg_issues_cache = {} if create_forgejo_issues else None
+    fg_collab_cache = {} if create_forgejo_issues else None
     story_gen = (
         None
         if no_ai
@@ -247,6 +253,22 @@ def create_tasks_from_excel_service(
                     print(
                         f"⚠️ Task created, but failed to write ClickUp ID {new_task_id} "
                         f"back to Excel row {excel_row_index} (Column {clickup_col_letter})"
+                    )
+
+                if create_forgejo_issues and fg_repo is not None:
+                    created_task_json = response.json()
+                    create_single_forgejo_issue_for_task(
+                        fg_repo=fg_repo,
+                        cu_repo=clickup_repo,
+                        list_cfg=target,
+                        task_id=new_task_id,
+                        task_name=task_name,
+                        markdown_description=task_description,
+                        tags_or_areas=[area_str, *final_tags],
+                        clickup_assignees=created_task_json.get("assignees") or [],
+                        due_date_ms=due_ms,
+                        issues_cache=fg_issues_cache,
+                        collab_cache=fg_collab_cache,
                     )
             else:
                 error_msg = response.text if response else "No response returned"

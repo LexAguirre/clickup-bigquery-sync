@@ -96,6 +96,9 @@ Below is the summary of all available CLI subcommands in `main.py`:
 | `update-tasks-from-excel` | Updates existing ClickUp task descriptions for rows marked with `NEEDS UPDATE` = `TRUE`. |
 | `upload-gcs` | Uploads local files with sanitized names to Google Cloud Storage (`pm_clickup_data`). |
 | `clean-gcs-bucket` | Deletes objects stored in the specified Google Cloud Storage bucket. |
+| `list-forgejo-repos` | Lists accessible Forgejo repositories and optionally links selected `owner/repo` entries into `list_config.json`. |
+| `sync-clickup-to-forgejo` | Creates Forgejo Issues from ClickUp tasks routed automatically by `ÁREA`/`TAGS` (skipping Management/Design tasks). |
+| `sync-forgejo-to-clickup` | Detects linked Forgejo Branches & Pull Requests (`open` / `merged`) and advances ClickUp task statuses + comments. |
 
 ---
 
@@ -232,6 +235,24 @@ Deletes files stored inside the GCS bucket:
 python main.py clean-gcs-bucket --bucket pm_clickup_data
 ```
 
+#### 12. Forgejo ↔ ClickUp Integration (`list-forgejo-repos`, `sync-clickup-to-forgejo`, `sync-forgejo-to-clickup`)
+Discovers Forgejo repositories, creates Forgejo Issues routed automatically by `ÁREA`/`TAGS` (omitting Management/Design tasks), and advances ClickUp task statuses when developers create branches or open/merge Pull Requests:
+```bash
+# Discover accessible Forgejo repositories
+python main.py list-forgejo-repos
+
+# Preview / Create Forgejo Issues from open ClickUp tasks (routed by Frontend, Backend, DB, Infraestructura)
+python main.py sync-clickup-to-forgejo --limit 10 --dry-run
+python main.py sync-clickup-to-forgejo --limit 10
+
+# Or create Forgejo Issues automatically while generating new ClickUp stories from Excel
+python main.py create-tasks-from-excel --limit 5 --create-forgejo-issues
+
+# Preview / Sync Forgejo Branch ('dev') & PR ('en revisión (qa)' / 'ready to publish') status back into ClickUp
+python main.py sync-forgejo-to-clickup --dry-run
+python main.py sync-forgejo-to-clickup
+```
+
 ---
 
 ## 📁 Project Structure (Modular / Layered Architecture)
@@ -265,6 +286,11 @@ clickup-bigquery-sync/
 │   ├── diagnostics/                    # Workspace diagnostics & Excel-ClickUp integrity checks
 │   │   ├── commands.py                 # CLI: diagnose, compare-dates, verify-clickup-ids
 │   │   └── service.py                  # Access tree explorer, date/weekend diff, ClickUp ID check
+│   ├── forgejo/                        # Forgejo Git REST API v1 integration (Issues, Branches, PRs)
+│   │   ├── commands.py                 # CLI: list-forgejo-repos, sync-clickup-to-forgejo, sync-forgejo-to-clickup
+│   │   ├── repository.py               # BasicAuth/Token client, Issues, Branches, PRs & Collaborators
+│   │   ├── service.py                  # Bidirectional ClickUp <-> Forgejo issue & PR status sync
+│   │   └── utils.py                    # Area/Tag repo router, decimal-safe ID matcher & status rules
 │   ├── multimedia/                     # Multimedia context management in Google Cloud Storage
 │   │   ├── commands.py                 # CLI: upload-gcs, clean-gcs-bucket
 │   │   ├── repository.py               # GCS bucket upload/cleanup client

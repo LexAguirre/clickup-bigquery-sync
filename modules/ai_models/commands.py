@@ -22,6 +22,7 @@ def _handle_create_tasks(args: argparse.Namespace) -> None:
         model_name=args.model,
         config_file=args.config_file,
         no_ai=args.no_ai,
+        create_forgejo_issues=args.create_forgejo_issues,
     )
 
 
@@ -79,6 +80,11 @@ def register_commands(subparsers: argparse._SubParsersAction) -> None:
         "--no-ai",
         action="store_true",
         help="Bypass Gemini AI description generation and use raw activity description for fast testing",
+    )
+    c_parser.add_argument(
+        "--create-forgejo-issues",
+        action="store_true",
+        help="Automatically create the corresponding Forgejo Issue routed by ÁREA/TAGS when each ClickUp task is created",
     )
     c_parser.set_defaults(handler=_handle_create_tasks)
 

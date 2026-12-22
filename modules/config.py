@@ -46,6 +46,16 @@ MS_CLIENT_SECRET: Optional[str] = os.getenv("MS_CLIENT_SECRET") or os.getenv("CL
 MS_USER_EMAIL: Optional[str] = os.getenv("MS_USER_EMAIL") or os.getenv("CORREO_USUARIO")
 MS_DRIVE_ITEM_ID: Optional[str] = os.getenv("MS_DRIVE_ITEM_ID") or os.getenv("DRIVE_ITEM_ID")
 
+# Forgejo / Gitea API Configuration (supports both FORGIO_* and FORGEJO_* env keys)
+FORGEJO_BASE_URL: str = (
+    os.getenv("FORGEJO_BASE_URL")
+    or os.getenv("FORGIO_BASE_URL")
+    or "https://forgejo.mxmart.mx/api/v1"
+).rstrip("/")
+FORGEJO_USERNAME: Optional[str] = os.getenv("FORGIO_USERNAME") or os.getenv("FORGEJO_USERNAME")
+FORGEJO_PASSWORD: Optional[str] = os.getenv("FORGIO_PASSWORD") or os.getenv("FORGEJO_PASSWORD")
+FORGEJO_TOKEN: Optional[str] = os.getenv("FORGIO_TOKEN") or os.getenv("FORGEJO_TOKEN")
+
 
 def is_truthy(val: Any) -> bool:
     """Evaluates boolean or string truthiness (True, 'true', '1', 'yes')."""
