@@ -159,6 +159,7 @@ class ClickUpRepository:
         include_subtasks: bool = True,
         include_closed: bool = True,
         include_timl: bool = True,
+        include_markdown_description: bool = False,
         request_delay: float = 0.2,
     ) -> List[Dict[str, Any]]:
         """
@@ -177,6 +178,8 @@ class ClickUpRepository:
                 "include_closed": "true" if include_closed else "false",
                 "include_timl": "true" if include_timl else "false",
             }
+            if include_markdown_description:
+                params["include_markdown_description"] = "true"
             response = self._request_with_retry("GET", url, params=params)
             if not response or response.status_code != 200:
                 break
@@ -289,6 +292,24 @@ class ClickUpRepository:
         if response is not None:
             print(f"❌ ClickUp API Error ({response.status_code}): {response.text}")
         return False
+
+    def update_task_status(self, task_id: str, status: str) -> bool:
+        payload = {"status": status}
+        response = self._request_with_retry(
+            "PUT", f"{CLICKUP_BASE_URL}/task/{task_id}", json=payload
+        )
+        if response and response.status_code in [200, 201]:
+            return True
+        if response is not None:
+            print(f"❌ ClickUp API Error updating status ({response.status_code}): {response.text}")
+        return False
+
+    def add_task_comment(self, task_id: str, comment_text: str, notify_all: bool = False) -> bool:
+        payload = {"comment_text": comment_text, "notify_all": notify_all}
+        response = self._request_with_retry(
+            "POST", f"{CLICKUP_BASE_URL}/task/{task_id}/comment", json=payload
+        )
+        return bool(response and response.status_code in [200, 201])
 
     def create_dependency(self, blocked_task_id: str, blocking_task_id: str) -> bool:
         url = f"{CLICKUP_BASE_URL}/task/{blocked_task_id}/dependency"

@@ -11,3 +11,5 @@ ERR_MISSING_LIST_LOCATION = (
 )
 ERR_NO_ACTIVE_LISTS = "No List ID provided and no active list mappings found in list_config.json."
 ERR_MISSING_LOG_ID = "'--log-id' is required for this operation."
+ERR_MISSING_FORGEJO_CREDS = "Forgejo credentials missing. Configure FORGIO_USERNAME/FORGIO_PASSWORD (or FORGIO_TOKEN) in .env."
+ERR_MISSING_FORGEJO_CREDS = "Forgejo credentials missing. Configure FORGIO_USERNAME/FORGIO_PASSWORD (or FORGIO_TOKEN) in .env."

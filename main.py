@@ -14,6 +14,7 @@ from modules.datastore.commands import register_commands as register_datastore_c
 from modules.diagnostics.commands import (
     register_commands as register_diagnostics_commands,
 )
+from modules.forgejo.commands import register_commands as register_forgejo_commands
 from modules.multimedia.commands import (
     register_commands as register_multimedia_commands,
 )
@@ -53,6 +54,9 @@ def build_cli() -> argparse.ArgumentParser:
 
     # MULTIMEDIA (GOOGLE CLOUD STORAGE) #
     register_multimedia_commands(subparsers)
+
+    # FORGEJO GIT INTEGRATION #
+    register_forgejo_commands(subparsers)
 
     return parser
 
