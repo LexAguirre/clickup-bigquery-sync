@@ -174,8 +174,30 @@ class ForgejoRepository:
         return self._paginate_repo_items(full_name, "pulls", {"state": state})
 
     def list_repo_collaborators(self, full_name: str) -> List[Dict[str, Any]]:
-        """Lists repository collaborators for mapping ClickUp emails to Forgejo usernames."""
+        """
+        Lists all users who can be assigned Issues in a repository via `/assignees`
+        (includes both Organization Team members and direct collaborators).
+        """
+        resp = self._request_with_retry("GET", f"/repos/{full_name}/assignees")
+        self._raise_for_auth_error(resp)
+        if resp.status_code == 200 and isinstance(resp.json(), list):
+            return resp.json()
         return self._paginate_repo_items(full_name, "collaborators")
+
+    def list_all_users_email_map(self) -> Dict[str, str]:
+        """Builds an email -> Forgejo login map via /users/search (resolves aliases like Hiram)."""
+        resp = self._request_with_retry("GET", "/users/search", params={"limit": 100})
+        if resp.status_code != 200:
+            return {}
+        data = resp.json()
+        users = data.get("data", []) if isinstance(data, dict) else []
+        email_map: Dict[str, str] = {}
+        for u in users:
+            login = str(u.get("login") or "").strip()
+            email = str(u.get("email") or "").strip().lower()
+            if login and email and "noreply" not in email:
+                email_map[email] = login
+        return email_map
 
     def create_issue(
         self,
@@ -200,3 +222,49 @@ class ForgejoRepository:
             f"❌ Failed creating Forgejo issue in '{full_name}' [{resp.status_code}]: {resp.text[:200]}"
         )
         return None
+
+    def update_issue(
+        self,
+        full_name: str,
+        issue_number: int,
+        body: Optional[str] = None,
+        title: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Updates an existing Forgejo Issue's title and/or Markdown body via PATCH."""
+        payload: Dict[str, Any] = {}
+        if title is not None:
+            payload["title"] = title
+        if body is not None:
+            payload["body"] = body
+        if not payload:
+            return None
+
+        resp = self._request_with_retry(
+            "PATCH", f"/repos/{full_name}/issues/{int(issue_number)}", json=payload
+        )
+        self._raise_for_auth_error(resp)
+        if resp.status_code in {200, 201}:
+            return resp.json()
+        print(
+            f"❌ Failed updating Forgejo issue #{issue_number} in '{full_name}' "
+            f"[{resp.status_code}]: {resp.text[:200]}"
+        )
+        return None
+
+    def is_commit_in_ref(self, full_name: str, target_ref: str, commit_sha: str) -> bool:
+        """
+        Returns True if `commit_sha` is an ancestor of (contained in) `target_ref`
+        by checking Forgejo's `/compare/{target_ref}...{commit_sha}` (`total_commits == 0`).
+        """
+        if not target_ref or not commit_sha:
+            return False
+        resp = self._request_with_retry(
+            "GET", f"/repos/{full_name}/compare/{target_ref}...{commit_sha}"
+        )
+        if resp.status_code != 200:
+            return False
+        try:
+            data = resp.json()
+            return int(data.get("total_commits", 1)) == 0
+        except Exception:
+            return False
