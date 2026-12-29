@@ -16,7 +16,10 @@ from modules.config import load_list_mappings
 from modules.constants import DEFAULT_EXCEL_SHEET, STATUS_MAP_EXCEL_TO_CLICKUP
 from modules.error_messages import ERR_NO_ACTIVE_LISTS
 from modules.forgejo.repository import ForgejoRepository
-from modules.forgejo.service import create_single_forgejo_issue_for_task
+from modules.forgejo.service import (
+    create_single_forgejo_issue_for_task,
+    sync_updated_task_to_forgejo_issue,
+)
 from modules.regex_constants import NUMERIC_DEPENDENCY_IDS_PATTERN
 from modules.utils import excel_date_to_clickup_ms
 from modules.xlsx_management.repository import MSGraphRepository
@@ -39,7 +42,7 @@ def create_tasks_from_excel_service(
     model_name: Optional[str] = None,
     config_file: Optional[str] = None,
     no_ai: bool = False,
-    create_forgejo_issues: bool = False,
+    create_forgejo_issues: bool = True,
 ) -> None:
     """
     Reads unlinked rows from Excel Online, generates task descriptions via Gemini AI (unless --no-ai),
@@ -255,21 +258,24 @@ def create_tasks_from_excel_service(
                         f"back to Excel row {excel_row_index} (Column {clickup_col_letter})"
                     )
 
-                if create_forgejo_issues and fg_repo is not None:
+                if create_forgejo_issues and fg_repo is not None and target.get("forgejo_repos"):
                     created_task_json = response.json()
-                    create_single_forgejo_issue_for_task(
-                        fg_repo=fg_repo,
-                        cu_repo=clickup_repo,
-                        list_cfg=target,
-                        task_id=new_task_id,
-                        task_name=task_name,
-                        markdown_description=task_description,
-                        tags_or_areas=[area_str, *final_tags],
-                        clickup_assignees=created_task_json.get("assignees") or [],
-                        due_date_ms=due_ms,
-                        issues_cache=fg_issues_cache,
-                        collab_cache=fg_collab_cache,
-                    )
+                    try:
+                        create_single_forgejo_issue_for_task(
+                            fg_repo=fg_repo,
+                            cu_repo=clickup_repo,
+                            list_cfg=target,
+                            task_id=new_task_id,
+                            task_name=task_name,
+                            markdown_description=task_description,
+                            tags_or_areas=[area_str, *final_tags],
+                            clickup_assignees=created_task_json.get("assignees") or [],
+                            due_date_ms=due_ms,
+                            issues_cache=fg_issues_cache,
+                            collab_cache=fg_collab_cache,
+                        )
+                    except (ValueError, PermissionError, RuntimeError) as fg_err:
+                        print(f"  ⚠️ Skipped Forgejo Issue creation: {fg_err}")
             else:
                 error_msg = response.text if response else "No response returned"
                 print(f"❌ Failed to create task '{task_name}': {error_msg}")
@@ -316,25 +322,36 @@ def update_tasks_from_excel_service(
     instruction_path: Optional[str] = None,
     model_name: Optional[str] = None,
     config_file: Optional[str] = None,
+    sync_forgejo_issues: bool = True,
 ) -> None:
     """
     Filters Excel rows where 'NEEDS UPDATE' == TRUE, fetches current ClickUp description,
-    applies 'UPDATE PROMPT' + GCS media via Gemini AI, updates ClickUp, and resets 'NEEDS UPDATE' to FALSE.
+    applies 'UPDATE PROMPT' + GCS media via Gemini AI, updates ClickUp (and its Forgejo Issue),
+    and resets 'NEEDS UPDATE' to FALSE.
     """
-    print("\n🚀 Starting update process: Excel ('NEEDS UPDATE') ➡️ ClickUp...")
+    print("\n🚀 Starting update process: Excel ('NEEDS UPDATE') ➡️ ClickUp + Forgejo...")
 
     update_inst_path = instruction_path or DEFAULT_UPDATE_INSTRUCTION_FILE
 
-    if not drive_item_id or not user_email:
-        config_data = load_list_mappings(config_file, active_only=False)
-        if config_data:
-            active_cfg = next((c for c in config_data if c.get("is_active")), config_data[0])
-            drive_item_id = drive_item_id or active_cfg.get("drive_item_id")
-            user_email = user_email or active_cfg.get("user_email")
-            sheet_name = sheet_name or active_cfg.get("sheet_name", DEFAULT_EXCEL_SHEET)
+    config_data = load_list_mappings(config_file, active_only=False)
+    matched_cfg = {}
+    if config_data:
+        if drive_item_id:
+            matched_cfg = next(
+                (c for c in config_data if c.get("drive_item_id") == drive_item_id),
+                config_data[0],
+            )
+        else:
+            matched_cfg = next((c for c in config_data if c.get("is_active")), config_data[0])
+        drive_item_id = drive_item_id or matched_cfg.get("drive_item_id")
+        user_email = user_email or matched_cfg.get("user_email")
+        sheet_name = sheet_name or matched_cfg.get("sheet_name", DEFAULT_EXCEL_SHEET)
 
     ms_repo = MSGraphRepository(user_email=user_email, drive_item_id=drive_item_id)
     clickup_repo = ClickUpRepository()
+    fg_repo = ForgejoRepository() if sync_forgejo_issues else None
+    fg_issues_cache = {} if sync_forgejo_issues else None
+    fg_collab_cache = {} if sync_forgejo_issues else None
     story_gen = GeminiStoryRepository(instruction_path=update_inst_path, model=model_name)
     story_gen.start_chat()
 
@@ -415,6 +432,27 @@ def update_tasks_from_excel_service(
         if clickup_repo.update_task_description(clickup_id, new_description):
             updated_count += 1
             print(f"✅ ClickUp Task ID '{clickup_id}' description successfully updated.")
+
+            if sync_forgejo_issues and fg_repo is not None and matched_cfg.get("forgejo_repos"):
+                area_val = clean_row_str(row, "ÁREA")
+                row_tags = parse_tags_list(row)
+                cu_tags = [str(tg.get("name") or "") for tg in (task_details.get("tags") or [])]
+                try:
+                    sync_updated_task_to_forgejo_issue(
+                        fg_repo=fg_repo,
+                        cu_repo=clickup_repo,
+                        list_cfg=matched_cfg,
+                        task_id=clickup_id,
+                        task_name=str(task_details.get("name") or "").strip(),
+                        new_markdown_description=new_description,
+                        tags_or_areas=[area_val, *row_tags, *cu_tags],
+                        clickup_assignees=task_details.get("assignees") or [],
+                        due_date_ms=task_details.get("due_date"),
+                        issues_cache=fg_issues_cache,
+                        collab_cache=fg_collab_cache,
+                    )
+                except (ValueError, PermissionError, RuntimeError) as fg_err:
+                    print(f"  └ ⚠️ Skipped Forgejo Issue update: {fg_err}")
 
             needs_update_col_idx = list(df_raw.columns).index(needs_update_col) + 1
             col_letter = col_index_to_letter(needs_update_col_idx)

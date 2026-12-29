@@ -1,12 +1,20 @@
 """
 Pure stateless helpers for routing ClickUp tasks to Forgejo repositories by Area/Tags,
-extracting ClickUp/Issue identifiers, and matching Branches & Pull Requests to ClickUp lifecycle stages.
+extracting ClickUp/Issue identifiers, and evaluating the Gitflow status lifecycle:
+  0%   TICKETS / PENDIENTE : Issue / Task without feature branch
+  20%  EN PROCESO          : Feature branch created
+  40%  TESTING             : Open PR targeting dev/development
+  60%  DOCUMENTANDO        : Manual ClickUp status (preserved against lower stages)
+  70%  DEV                 : PR merged into dev/development (not yet in QA or prod)
+  80%  EN REVISIÓN (QA)    : Merged commit promoted into QA/qa/staging branch
+  95%  READY TO PUBLISH    : Open release PR targeting prod/main containing the commit
+  100% FINALIZADO / COMPLETADO : Commit merged into prod/main branch
 """
 
 import re
 import unicodedata
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from modules.constants import STATUS_MAP_CLICKUP_TO_EXCEL, STATUS_PROGRESS_MAP
 
@@ -23,6 +31,14 @@ SKIPPED_NON_CODE_AREAS = {
     "gestion",
     "pm",
     "qa",
+    "base de datos",
+    "bases de datos",
+    "bd",
+    "db",
+    "database",
+    "sql",
+    "modelo de datos",
+    "data & analytics",
 }
 
 AREA_CANONICAL_ALIASES: Dict[str, str] = {
@@ -36,14 +52,8 @@ AREA_CANONICAL_ALIASES: Dict[str, str] = {
     "back-end": "backend",
     "api": "backend",
     "ia": "backend",
+    "ai": "backend",
     "inteligencia artificial": "backend",
-    "base de datos": "base de datos",
-    "bases de datos": "base de datos",
-    "bd": "base de datos",
-    "db": "base de datos",
-    "database": "base de datos",
-    "sql": "base de datos",
-    "modelo de datos": "base de datos",
     "infraestructura": "infraestructura",
     "infra": "infraestructura",
     "devops": "infraestructura",
@@ -53,28 +63,48 @@ AREA_CANONICAL_ALIASES: Dict[str, str] = {
     "seguridad": "infraestructura",
 }
 
+DEV_BRANCH_CANDIDATES = ("dev", "development", "develop")
+QA_BRANCH_CANDIDATES = ("qa", "staging", "test")
+PROD_BRANCH_CANDIDATES = ("prod", "production", "main", "master")
+
 SHARED_BASE_BRANCHES = {
-    "main",
-    "master",
-    "dev",
-    "development",
-    "qa",
-    "staging",
-    "prod",
-    "production",
+    *DEV_BRANCH_CANDIDATES,
+    *QA_BRANCH_CANDIDATES,
+    *PROD_BRANCH_CANDIDATES,
+    "dev-to-qa",
+    "qa-to-main",
 }
+
+STAGE_RANK: Dict[str, int] = {
+    "branch": 1,  # 20% - EN PROCESO (branch created)
+    "pr_open_dev": 2,  # 40% - TESTING (PR open to dev)
+    "merged_dev": 3,  # 70% - DEV (PR merged to dev)
+    "in_qa": 4,  # 80% - EN REVISIÓN (QA) (commits promoted to QA)
+    "pr_open_prod": 5,  # 95% - READY TO PUBLISH (PR open to prod/main)
+    "in_prod": 6,  # 100% - FINALIZADO / COMPLETADO (merged to prod/main)
+}
+
+
+@dataclass(frozen=True)
+class RepoEnvBranches:
+    dev_branch: Optional[str]
+    qa_branch: Optional[str]
+    prod_branch: Optional[str]
 
 
 @dataclass(frozen=True)
 class ForgejoGitActivityMatch:
     repo_full_name: str
-    stage: str  # "branch" | "pr_open" | "pr_merged"
+    stage: str
     target_status: str
+    progress_ratio: float
     branch_name: Optional[str]
     branch_url: Optional[str]
     pr_number: Optional[int]
     pr_title: Optional[str]
     pr_url: Optional[str]
+    release_pr_number: Optional[int]
+    release_pr_url: Optional[str]
     issue_number: Optional[int]
 
 
@@ -113,11 +143,28 @@ def extract_clickup_id_from_body(body: Optional[str]) -> Optional[str]:
 def build_forgejo_issue_body(markdown_desc: str, clickup_task_id: str) -> str:
     """Formats the Forgejo Issue body with a deterministic ClickUp traceability marker."""
     base = (markdown_desc or "").strip()
+    # Avoid appending duplicate footer if already present
+    if clickup_task_id and extract_clickup_id_from_body(base) == clickup_task_id:
+        return base
     footer = (
         f"\n\n---\n🔗 **ClickUp Task:** [{clickup_task_id}](https://app.clickup.com/t/{clickup_task_id})\n"
         f"<!-- clickup-task-id: {clickup_task_id} -->"
     )
     return f"{base}{footer}" if base else footer.lstrip()
+
+
+def detect_repo_env_branches(branches: List[Dict[str, Any]]) -> RepoEnvBranches:
+    """Identifies exact case-preserved dev, QA, and prod/main branch names present in a repo."""
+    by_lower: Dict[str, str] = {}
+    for b in branches:
+        name = str(b.get("name") or "").strip()
+        if name:
+            by_lower[name.lower()] = name
+
+    dev_b = next((by_lower[c] for c in DEV_BRANCH_CANDIDATES if c in by_lower), None)
+    qa_b = next((by_lower[c] for c in QA_BRANCH_CANDIDATES if c in by_lower), None)
+    prod_b = next((by_lower[c] for c in PROD_BRANCH_CANDIDATES if c in by_lower), None)
+    return RepoEnvBranches(dev_branch=dev_b, qa_branch=qa_b, prod_branch=prod_b)
 
 
 def resolve_target_forgejo_repo(
@@ -147,8 +194,10 @@ def resolve_target_forgejo_repo(
 
     normalized_candidates = [normalize_text_key(x) for x in tags_or_areas if str(x).strip()]
 
-    # First check if any tag/area maps to a canonical engineering area
     for candidate in normalized_candidates:
+        if candidate in SKIPPED_NON_CODE_AREAS:
+            continue
+
         if candidate in norm_area_map:
             return norm_area_map[candidate]
 
@@ -159,24 +208,15 @@ def resolve_target_forgejo_repo(
         if canonical and len(repos) == 1:
             return repos[0]
 
-        # Heuristic fallback across multiple repos if area_map wasn't explicitly set
         if canonical:
             for r in repos:
                 rl = r.lower()
                 if canonical == "frontend" and ("front" in rl or "web" in rl):
                     return r
-                if canonical in {"backend", "base de datos"} and ("back" in rl or "api" in rl):
+                if canonical == "backend" and ("back" in rl or "api" in rl):
                     return r
                 if canonical == "infraestructura" and ("infra" in rl or "iac" in rl):
                     return r
-
-    # If the task explicitly has non-code areas (Design / PM / QA) and no code area matched -> skip
-    if normalized_candidates and all(c in SKIPPED_NON_CODE_AREAS for c in normalized_candidates):
-        return None
-
-    # Single-repo project fallback only when not tagged as non-code
-    if len(repos) == 1 and normalized_candidates:
-        return repos[0]
 
     return None
 
@@ -184,7 +224,7 @@ def resolve_target_forgejo_repo(
 def should_advance_clickup_status(current_status_raw: str, target_status_raw: str) -> bool:
     """
     Ensures Forgejo sync only advances task progress forward and never downgrades completed
-    or blocked tasks (unless merging a PR).
+    or blocked tasks (unless merging to ready-to-publish / finalizado).
     """
     curr_norm = (current_status_raw or "").strip().lower()
     targ_norm = (target_status_raw or "").strip().lower()
@@ -216,23 +256,28 @@ def match_repo_git_activity(
     matched_issue: Optional[Dict[str, Any]],
     branches: List[Dict[str, Any]],
     pulls: List[Dict[str, Any]],
-    branch_status: str = "dev",
-    pr_open_status: str = "en revisión (qa)",
-    pr_merged_status: str = "ready to publish",
+    is_commit_in_ref_fn: Optional[Callable[[str, str], bool]] = None,
+    closed_status_name: str = "finalizado",
 ) -> Optional[ForgejoGitActivityMatch]:
     """
-    Determines whether a ClickUp task has an associated feature branch, open PR, or merged PR
-    in a given Forgejo repository via Issue ref, CLICKUP TITLE ID, Issue #number, or ClickUp ID.
+    Evaluates the Gitflow lifecycle for a task against a Forgejo repository:
+      - 100% FINALIZADO       : Merged PR commit is in prod/main (or merged directly into prod/main)
+      - 95%  READY TO PUBLISH : Open PR targeting prod/main contains the commit (or is the task PR)
+      - 80%  EN REVISIÓN (QA) : Merged PR commit is contained in QA branch
+      - 70%  DEV              : Feature PR merged into dev/development
+      - 40%  TESTING          : Feature PR open targeting dev/development (or QA)
+      - 20%  EN PROCESO       : Feature branch exists (no PR yet)
     """
     title_code = extract_title_code(task_name)
     issue_num: Optional[int] = matched_issue.get("number") if matched_issue else None
+    env_branches = detect_repo_env_branches(branches)
 
     # 1. Identify linked feature branch(es)
     linked_branches: List[str] = []
     if matched_issue and matched_issue.get("ref"):
         ref_str = str(matched_issue["ref"]).strip()
         branch_from_ref = ref_str.removeprefix("refs/heads/")
-        if branch_from_ref.lower() not in SHARED_BASE_BRANCHES:
+        if branch_from_ref and branch_from_ref.lower() not in SHARED_BASE_BRANCHES:
             linked_branches.append(branch_from_ref)
 
     for br in branches:
@@ -251,7 +296,7 @@ def match_repo_git_activity(
             if bname not in linked_branches:
                 linked_branches.append(bname)
 
-    # 2. Identify linked Pull Requests
+    # 2. Identify Pull Requests belonging directly to this task/issue
     matched_prs: List[Dict[str, Any]] = []
     linked_branch_set = {b.lower() for b in linked_branches}
 
@@ -260,11 +305,14 @@ def match_repo_git_activity(
         pr_title = str(pr.get("title") or "")
         pr_body = str(pr.get("body") or "")
 
+        # Skip broad environment promotion PRs (dev -> QA, QA -> main) unless they explicitly mention this task
+        is_env_promotion_branch = head_ref.lower() in SHARED_BASE_BRANCHES
+
         is_match = False
-        if head_ref and head_ref.lower() in linked_branch_set:
+        if not is_env_promotion_branch and head_ref and head_ref.lower() in linked_branch_set:
             is_match = True
         elif title_code and (
-            contains_exact_code(head_ref, title_code)
+            (not is_env_promotion_branch and contains_exact_code(head_ref, title_code))
             or contains_exact_code(pr_title, title_code)
             or contains_exact_code(pr_body, title_code)
         ):
@@ -289,46 +337,182 @@ def match_repo_git_activity(
     primary_branch = linked_branches[0] if linked_branches else None
     branch_url = f"{base_web}/src/branch/{primary_branch}" if primary_branch else None
 
+    prod_lower = env_branches.prod_branch.lower() if env_branches.prod_branch else None
+    qa_lower = env_branches.qa_branch.lower() if env_branches.qa_branch else None
+
+    open_prod_release_prs = [
+        p
+        for p in pulls
+        if str(p.get("state") or "").lower() == "open"
+        and prod_lower
+        and str((p.get("base") or {}).get("ref") or "").strip().lower() == prod_lower
+    ]
+
+    # 3. Evaluate Merged Feature PRs (check promotion to prod -> open prod PR -> QA -> dev)
     merged_prs = [p for p in matched_prs if p.get("merged")]
     if merged_prs:
         chosen = merged_prs[0]
+        base_ref_lower = str((chosen.get("base") or {}).get("ref") or "").strip().lower()
+        commit_sha = str(
+            chosen.get("merge_commit_sha")
+            or chosen.get("merged_commit_id")
+            or (chosen.get("head") or {}).get("sha")
+            or ""
+        ).strip()
+        pr_branch = (
+            primary_branch or str((chosen.get("head") or {}).get("ref") or "").strip() or None
+        )
+
+        # 3a. Merged directly into prod/main OR promoted into prod/main
+        in_prod = False
+        if prod_lower and base_ref_lower == prod_lower:
+            in_prod = True
+        elif (
+            env_branches.prod_branch
+            and commit_sha
+            and is_commit_in_ref_fn is not None
+            and is_commit_in_ref_fn(env_branches.prod_branch, commit_sha)
+        ):
+            in_prod = True
+
+        if in_prod:
+            return ForgejoGitActivityMatch(
+                repo_full_name=repo_full_name,
+                stage="in_prod",
+                target_status=closed_status_name,
+                progress_ratio=1.0,
+                branch_name=pr_branch,
+                branch_url=branch_url,
+                pr_number=chosen.get("number"),
+                pr_title=chosen.get("title"),
+                pr_url=chosen.get("html_url"),
+                release_pr_number=None,
+                release_pr_url=None,
+                issue_number=issue_num,
+            )
+
+        # 3b. Commit is inside an OPEN PR from QA (or release branch) targeting prod/main -> 95%
+        if commit_sha and is_commit_in_ref_fn is not None:
+            for rel_pr in open_prod_release_prs:
+                rel_head_sha = str((rel_pr.get("head") or {}).get("sha") or "").strip()
+                rel_head_ref = str((rel_pr.get("head") or {}).get("ref") or "").strip()
+                check_ref = rel_head_sha or rel_head_ref
+                if check_ref and is_commit_in_ref_fn(check_ref, commit_sha):
+                    return ForgejoGitActivityMatch(
+                        repo_full_name=repo_full_name,
+                        stage="pr_open_prod",
+                        target_status="ready to publish",
+                        progress_ratio=0.95,
+                        branch_name=pr_branch,
+                        branch_url=branch_url,
+                        pr_number=chosen.get("number"),
+                        pr_title=chosen.get("title"),
+                        pr_url=chosen.get("html_url"),
+                        release_pr_number=rel_pr.get("number"),
+                        release_pr_url=rel_pr.get("html_url"),
+                        issue_number=issue_num,
+                    )
+
+        # 3c. Merged directly into QA OR promoted from dev into QA -> 80%
+        in_qa = False
+        if qa_lower and base_ref_lower == qa_lower:
+            in_qa = True
+        elif (
+            env_branches.qa_branch
+            and commit_sha
+            and is_commit_in_ref_fn is not None
+            and is_commit_in_ref_fn(env_branches.qa_branch, commit_sha)
+        ):
+            in_qa = True
+
+        if in_qa:
+            return ForgejoGitActivityMatch(
+                repo_full_name=repo_full_name,
+                stage="in_qa",
+                target_status="en revisión (qa)",
+                progress_ratio=0.80,
+                branch_name=pr_branch,
+                branch_url=branch_url,
+                pr_number=chosen.get("number"),
+                pr_title=chosen.get("title"),
+                pr_url=chosen.get("html_url"),
+                release_pr_number=None,
+                release_pr_url=None,
+                issue_number=issue_num,
+            )
+
+        # 3d. Merged into dev/development (not yet in QA or prod) -> 70% DEV
         return ForgejoGitActivityMatch(
             repo_full_name=repo_full_name,
-            stage="pr_merged",
-            target_status=pr_merged_status,
-            branch_name=primary_branch or (chosen.get("head") or {}).get("ref"),
+            stage="merged_dev",
+            target_status="dev",
+            progress_ratio=0.70,
+            branch_name=pr_branch,
             branch_url=branch_url,
             pr_number=chosen.get("number"),
             pr_title=chosen.get("title"),
             pr_url=chosen.get("html_url"),
+            release_pr_number=None,
+            release_pr_url=None,
             issue_number=issue_num,
         )
 
-    open_prs = [p for p in matched_prs if str(p.get("state", "")).lower() == "open"]
+    # 4. Evaluate Open Feature PRs
+    open_prs = [p for p in matched_prs if str(p.get("state") or "").lower() == "open"]
     if open_prs:
         chosen = open_prs[0]
+        base_ref_lower = str((chosen.get("base") or {}).get("ref") or "").strip().lower()
+        pr_branch = (
+            primary_branch or str((chosen.get("head") or {}).get("ref") or "").strip() or None
+        )
+
+        # Direct open PR targeting prod/main (e.g. single-branch repo or direct hotfix) -> 95%
+        if prod_lower and base_ref_lower == prod_lower and not env_branches.dev_branch:
+            return ForgejoGitActivityMatch(
+                repo_full_name=repo_full_name,
+                stage="pr_open_prod",
+                target_status="ready to publish",
+                progress_ratio=0.95,
+                branch_name=pr_branch,
+                branch_url=branch_url,
+                pr_number=chosen.get("number"),
+                pr_title=chosen.get("title"),
+                pr_url=chosen.get("html_url"),
+                release_pr_number=chosen.get("number"),
+                release_pr_url=chosen.get("html_url"),
+                issue_number=issue_num,
+            )
+
+        # Open PR to dev / development -> 40% TESTING
         return ForgejoGitActivityMatch(
             repo_full_name=repo_full_name,
-            stage="pr_open",
-            target_status=pr_open_status,
-            branch_name=primary_branch or (chosen.get("head") or {}).get("ref"),
+            stage="pr_open_dev",
+            target_status="testing",
+            progress_ratio=0.40,
+            branch_name=pr_branch,
             branch_url=branch_url,
             pr_number=chosen.get("number"),
             pr_title=chosen.get("title"),
             pr_url=chosen.get("html_url"),
+            release_pr_number=None,
+            release_pr_url=None,
             issue_number=issue_num,
         )
 
+    # 5. Feature Branch Only (no PR yet) -> 20% EN PROCESO
     if primary_branch:
         return ForgejoGitActivityMatch(
             repo_full_name=repo_full_name,
             stage="branch",
-            target_status=branch_status,
+            target_status="en proceso",
+            progress_ratio=0.20,
             branch_name=primary_branch,
             branch_url=branch_url,
             pr_number=None,
             pr_title=None,
             pr_url=None,
+            release_pr_number=None,
+            release_pr_url=None,
             issue_number=issue_num,
         )
 

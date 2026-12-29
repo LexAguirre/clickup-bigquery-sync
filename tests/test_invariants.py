@@ -81,6 +81,15 @@ def test_bigquery_table_name_sanitization() -> None:
 def test_status_progress_preserves_blocked_advance() -> None:
     assert calculate_status_progress("bloqueado", current_excel_progress=45) == 0.45
     assert calculate_status_progress("bloqueado", current_excel_progress=0.45) == 0.45
+    assert calculate_status_progress("tickets") == 0.0
+    assert calculate_status_progress("pendiente") == 0.0
+    assert calculate_status_progress("en proceso") == 0.20
+    assert calculate_status_progress("testing") == 0.40
+    assert calculate_status_progress("documentando") == 0.60
+    assert calculate_status_progress("dev") == 0.70
+    assert calculate_status_progress("en revisión (qa)") == 0.80
+    assert calculate_status_progress("en revision (qa)") == 0.80
+    assert calculate_status_progress("ready to publish") == 0.95
     assert calculate_status_progress("finalizado") == 1.0
     assert calculate_status_progress("completado") == 1.0
 

@@ -1,6 +1,6 @@
 """
 CLI command definitions and handlers for Forgejo repository discovery, Issue creation,
-and Branch / Pull Request synchronization back into ClickUp.
+and 7-stage Gitflow synchronization back into ClickUp.
 """
 
 import argparse
@@ -39,9 +39,6 @@ def _handle_sync_forgejo_to_clickup(args: argparse.Namespace) -> None:
     list_ids = parse_list_ids_arg(args.list_ids, config_file=args.config_file)
     sync_forgejo_to_clickup_service(
         list_ids=list_ids,
-        branch_status=args.branch_status,
-        pr_open_status=args.pr_open_status,
-        pr_merged_status=args.pr_merged_status,
         comment_clickup=not args.no_comment,
         config_file=args.config_file,
         dry_run=args.dry_run,
@@ -104,36 +101,18 @@ def register_commands(subparsers: argparse._SubParsersAction) -> None:
 
     f2c_parser = subparsers.add_parser(
         "sync-forgejo-to-clickup",
-        help="Detects Forgejo Branches & Pull Requests for linked tasks/issues and advances ClickUp status",
+        help="Evaluates the 7-stage Forgejo Gitflow pipeline (branch -> dev -> QA -> prod) and updates ClickUp",
     )
     f2c_parser.add_argument("--list-ids", type=str, help="Comma-separated ClickUp list IDs")
     f2c_parser.add_argument(
-        "--branch-status",
-        type=str,
-        default="dev",
-        help="ClickUp status when a task branch is created (default: 'dev')",
-    )
-    f2c_parser.add_argument(
-        "--pr-open-status",
-        type=str,
-        default="en revisión (qa)",
-        help="ClickUp status when a Pull Request is open (default: 'en revisión (qa)')",
-    )
-    f2c_parser.add_argument(
-        "--pr-merged-status",
-        type=str,
-        default="ready to publish",
-        help="ClickUp status when a Pull Request is merged (default: 'ready to publish')",
-    )
-    f2c_parser.add_argument(
         "--no-comment",
         action="store_true",
-        help="Skip posting branch/PR link comments on ClickUp tasks",
+        help="Skip posting branch/PR promotion comments on ClickUp tasks",
     )
     f2c_parser.add_argument("--config-file", type=str, help="Path to list_config.json")
     f2c_parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Preview ClickUp status updates from Forgejo branches/PRs without mutating ClickUp",
+        help="Preview 7-stage ClickUp status transitions without mutating ClickUp",
     )
     f2c_parser.set_defaults(handler=_handle_sync_forgejo_to_clickup)

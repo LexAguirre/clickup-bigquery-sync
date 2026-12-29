@@ -212,13 +212,13 @@ python main.py remove-excel-tasks --ids "34, 56, 78, 90, 284" --list-id 54985495
 ```
 
 #### 8. Create User Stories with Gemini AI (`create-tasks-from-excel`)
-Generates enriched tickets in ClickUp from unlinked Excel rows using instructions from `instructions/system_instruction.txt`:
+Generates enriched tickets in ClickUp from unlinked Excel rows using instructions from `instructions/system_instruction.txt` and automatically creates the corresponding Forgejo Issue routed by `ÁREA`/`TAGS` (pass `--no-forgejo` to skip):
 ```bash
 python main.py create-tasks-from-excel --list-id 95864895645 --limit 3
 ```
 
 #### 9. Update User Stories with Gemini AI (`update-tasks-from-excel`)
-Filters rows where `NEEDS UPDATE` = `TRUE`, retrieves the current ClickUp task description, applies updates requested in `UPDATE PROMPT` and GCS media attachments using `instructions/update_task_instruction.txt`, updates ClickUp, and unchecks the cell in Excel:
+Filters rows where `NEEDS UPDATE` = `TRUE`, retrieves the current ClickUp task description, applies updates requested in `UPDATE PROMPT` and GCS media attachments using `instructions/update_task_instruction.txt`, updates both ClickUp and its linked Forgejo Issue, and unchecks the cell in Excel:
 ```bash
 python main.py update-tasks-from-excel --limit 5
 ```
@@ -236,21 +236,28 @@ python main.py clean-gcs-bucket --bucket pm_clickup_data
 ```
 
 #### 12. Forgejo ↔ ClickUp Integration (`list-forgejo-repos`, `sync-clickup-to-forgejo`, `sync-forgejo-to-clickup`)
-Discovers Forgejo repositories, creates Forgejo Issues routed automatically by `ÁREA`/`TAGS` (omitting Management/Design tasks), and advances ClickUp task statuses when developers create branches or open/merge Pull Requests:
+Discovers Forgejo repositories, creates/updates Forgejo Issues routed automatically by `ÁREA`/`TAGS` (`Frontend`, `Backend` + `IA`, `Infraestructura` — omitting `Base de datos`, `Análisis y diseño`, `Gestión del proyecto`, `QA`, and `HITO` milestones), and evaluates the **Gitflow status & progress lifecycle** across `sync-forgejo-to-clickup` and `sync-clickup-to-excel`:
+- `0%` (`TICKETS` / `PENDIENTE`): Issue without branch
+- `20%` (`EN PROCESO`): Feature branch created
+- `40%` (`TESTING`): Open PR targeting `dev`/`development`
+- `60%` (`DOCUMENTANDO`): Manual ClickUp status (preserved when set)
+- `70%` (`DEV`): PR merged into `dev`/`development`
+- `80%` (`EN REVISIÓN (QA)`): Merged commit promoted into `QA` branch
+- `95%` (`READY TO PUBLISH`): Open release PR targeting `prod`/`main` containing the commit
+- `100%` (`FINALIZADO` / `COMPLETADO`): Release PR merged into `prod`/`main`
+
 ```bash
 # Discover accessible Forgejo repositories
 python main.py list-forgejo-repos
 
-# Preview / Create Forgejo Issues from open ClickUp tasks (routed by Frontend, Backend, DB, Infraestructura)
+# Preview / Create Forgejo Issues from open ClickUp tasks
 python main.py sync-clickup-to-forgejo --limit 10 --dry-run
 python main.py sync-clickup-to-forgejo --limit 10
 
-# Or create Forgejo Issues automatically while generating new ClickUp stories from Excel
-python main.py create-tasks-from-excel --limit 5 --create-forgejo-issues
-
-# Preview / Sync Forgejo Branch ('dev') & PR ('en revisión (qa)' / 'ready to publish') status back into ClickUp
+# Preview / Sync Forgejo Gitflow into ClickUp (and then reflect 20%/40%/60%/70%/80%/95%/100% in Excel)
 python main.py sync-forgejo-to-clickup --dry-run
 python main.py sync-forgejo-to-clickup
+python main.py sync-clickup-to-excel
 ```
 
 ---

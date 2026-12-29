@@ -22,7 +22,7 @@ def _handle_create_tasks(args: argparse.Namespace) -> None:
         model_name=args.model,
         config_file=args.config_file,
         no_ai=args.no_ai,
-        create_forgejo_issues=args.create_forgejo_issues,
+        create_forgejo_issues=not args.no_forgejo,
     )
 
 
@@ -35,6 +35,7 @@ def _handle_update_tasks(args: argparse.Namespace) -> None:
         instruction_path=args.instruction_file,
         model_name=args.model,
         config_file=args.config_file,
+        sync_forgejo_issues=not args.no_forgejo,
     )
 
 
@@ -82,9 +83,9 @@ def register_commands(subparsers: argparse._SubParsersAction) -> None:
         help="Bypass Gemini AI description generation and use raw activity description for fast testing",
     )
     c_parser.add_argument(
-        "--create-forgejo-issues",
+        "--no-forgejo",
         action="store_true",
-        help="Automatically create the corresponding Forgejo Issue routed by ÁREA/TAGS when each ClickUp task is created",
+        help="Skip automatic Forgejo Issue creation alongside ClickUp task creation",
     )
     c_parser.set_defaults(handler=_handle_create_tasks)
 
@@ -113,5 +114,10 @@ def register_commands(subparsers: argparse._SubParsersAction) -> None:
         "--config-file",
         type=str,
         help="Path to JSON/TXT file containing list_id to drive_item_id mappings",
+    )
+    u_parser.add_argument(
+        "--no-forgejo",
+        action="store_true",
+        help="Skip automatic update of the corresponding Forgejo Issue",
     )
     u_parser.set_defaults(handler=_handle_update_tasks)

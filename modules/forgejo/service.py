@@ -1,16 +1,18 @@
 """
-Business logic for discovering Forgejo repositories, creating Forgejo Issues from ClickUp tasks
-routed by Area/Tags, and syncing Forgejo Branch/PR activity back to ClickUp task statuses.
+Business logic for discovering Forgejo repositories, creating/updating Forgejo Issues from ClickUp
+and Excel tasks routed by Area/Tags, and syncing the 7-stage Forgejo Gitflow lifecycle into ClickUp.
 """
 
 import json
 import os
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from modules.clickup.repository import ClickUpRepository
 from modules.config import get_config_mappings, resolve_config_path
 from modules.forgejo.repository import ForgejoRepository
 from modules.forgejo.utils import (
+    STAGE_RANK,
+    ForgejoGitActivityMatch,
     build_forgejo_issue_body,
     extract_clickup_id_from_body,
     extract_title_code,
@@ -123,16 +125,26 @@ def list_forgejo_repos_service(
 
 
 def _resolve_forgejo_assignees(
-    clickup_assignees: List[Dict[str, Any]], collaborators: List[Dict[str, Any]]
+    clickup_assignees: List[Dict[str, Any]],
+    collaborators: List[Dict[str, Any]],
+    global_email_map: Optional[Dict[str, str]] = None,
 ) -> List[str]:
-    """Maps ClickUp assignee emails/names to valid Forgejo collaborator logins."""
+    """
+    Maps ClickUp assignee emails/names to valid Forgejo assignable logins for the target repo.
+    Supports exact email (e.g. hiram.brizuela@mxmart.mx -> 'Hiram'), email prefix ('cesar.garcia'),
+    and full-name fallback.
+    """
     by_login: Dict[str, str] = {}
+    by_email: Dict[str, str] = {}
     by_name: Dict[str, str] = {}
     for col in collaborators:
         login = str(col.get("login") or "").strip()
         if not login:
             continue
         by_login[login.lower()] = login
+        col_email = str(col.get("email") or "").strip().lower()
+        if col_email and "noreply" not in col_email:
+            by_email[col_email] = login
         full_name = normalize_text_key(str(col.get("full_name") or ""))
         if full_name:
             by_name[full_name] = login
@@ -144,7 +156,13 @@ def _resolve_forgejo_assignees(
         uname = normalize_text_key(str(cu_user.get("username") or ""))
 
         login_found = None
-        if local_part and local_part in by_login:
+        if email and email in by_email:
+            login_found = by_email[email]
+        elif email and global_email_map and email in global_email_map:
+            candidate_login = global_email_map[email]
+            if candidate_login.lower() in by_login:
+                login_found = by_login[candidate_login.lower()]
+        elif local_part and local_part in by_login:
             login_found = by_login[local_part]
         elif uname and uname in by_name:
             login_found = by_name[uname]
@@ -154,7 +172,7 @@ def _resolve_forgejo_assignees(
     return matched
 
 
-def _find_existing_issue_for_task(
+def find_existing_issue_for_task(
     task_id: str, task_name: str, existing_issues: List[Dict[str, Any]]
 ) -> Optional[Dict[str, Any]]:
     """Finds an already-created Forgejo Issue by ClickUp ID marker, Title Code, or exact title."""
@@ -169,7 +187,7 @@ def _find_existing_issue_for_task(
         ititle = str(issue.get("title") or "").strip()
         if title_code and extract_title_code(ititle) == title_code:
             return issue
-        if ititle.lower() == norm_task_name:
+        if norm_task_name and ititle.lower() == norm_task_name:
             return issue
 
     return None
@@ -205,7 +223,7 @@ def create_single_forgejo_issue_for_task(
         if issues_cache is not None:
             issues_cache[target_repo] = repo_issues
 
-    existing = _find_existing_issue_for_task(task_id, task_name, repo_issues)
+    existing = find_existing_issue_for_task(task_id, task_name, repo_issues)
     if existing:
         return None
 
@@ -216,7 +234,18 @@ def create_single_forgejo_issue_for_task(
         if collab_cache is not None:
             collab_cache[target_repo] = collabs
 
-    fg_assignees = _resolve_forgejo_assignees(clickup_assignees or [], collabs)
+    if collab_cache is not None and "__email_map__" in collab_cache:
+        email_map = collab_cache["__email_map__"]  # type: ignore[assignment]
+    else:
+        email_map = fg_repo.list_all_users_email_map()
+        if collab_cache is not None:
+            collab_cache["__email_map__"] = email_map  # type: ignore[assignment]
+
+    fg_assignees = _resolve_forgejo_assignees(
+        clickup_assignees or [],
+        collabs,
+        global_email_map=email_map,  # type: ignore[arg-type]
+    )
     due_str = format_timestamp_date_only(due_date_ms)
     due_iso = f"{due_str}T18:00:00Z" if due_str else None
     body = build_forgejo_issue_body(markdown_description, task_id)
@@ -246,6 +275,148 @@ def create_single_forgejo_issue_for_task(
                 f"🔧 [Forgejo] Issue #{issue_num} creado en {target_repo}: {issue_url}",
             )
     return created
+
+
+def sync_updated_task_to_forgejo_issue(
+    fg_repo: ForgejoRepository,
+    cu_repo: ClickUpRepository,
+    list_cfg: Dict[str, Any],
+    task_id: str,
+    task_name: str,
+    new_markdown_description: str,
+    tags_or_areas: Iterable[str],
+    clickup_assignees: Optional[List[Dict[str, Any]]] = None,
+    due_date_ms: Optional[Any] = None,
+    issues_cache: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+    collab_cache: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Updates the corresponding Forgejo Issue body/title when a ClickUp story is updated
+    (or creates the Issue if the task is a code area and did not have one yet).
+    """
+    repos: List[str] = [r for r in (list_cfg.get("forgejo_repos") or []) if r]
+    if not repos and list_cfg.get("forgejo_repo"):
+        repos = [list_cfg["forgejo_repo"]]
+    if not repos:
+        return None
+
+    preferred_repo = resolve_target_forgejo_repo(tags_or_areas, task_name, list_cfg)
+    if not preferred_repo:
+        return None
+
+    search_order: List[str] = []
+    if preferred_repo in repos:
+        search_order.append(preferred_repo)
+    for r in repos:
+        if r not in search_order:
+            search_order.append(r)
+
+    for repo_name in search_order:
+        if issues_cache is not None and repo_name in issues_cache:
+            repo_issues = issues_cache[repo_name]
+        else:
+            repo_issues = fg_repo.list_repo_issues(repo_name, state="all")
+            if issues_cache is not None:
+                issues_cache[repo_name] = repo_issues
+
+        existing = find_existing_issue_for_task(task_id, task_name, repo_issues)
+        if existing and existing.get("number"):
+            issue_num = int(existing["number"])
+            new_body = build_forgejo_issue_body(new_markdown_description, task_id)
+            updated = fg_repo.update_issue(
+                full_name=repo_name,
+                issue_number=issue_num,
+                body=new_body,
+                title=task_name or None,
+            )
+            if updated:
+                existing["body"] = new_body
+                if task_name:
+                    existing["title"] = task_name
+                print(f"  └ 🔧 Forgejo Issue #{issue_num} in '{repo_name}' updated successfully.")
+            return updated
+
+    # If not found yet and it maps to an engineering repository, create it so it stays in sync
+    if preferred_repo:
+        return create_single_forgejo_issue_for_task(
+            fg_repo=fg_repo,
+            cu_repo=cu_repo,
+            list_cfg=list_cfg,
+            task_id=task_id,
+            task_name=task_name,
+            markdown_description=new_markdown_description,
+            tags_or_areas=tags_or_areas,
+            clickup_assignees=clickup_assignees,
+            due_date_ms=due_date_ms,
+            issues_cache=issues_cache,
+            collab_cache=collab_cache,
+            comment_clickup=True,
+        )
+    return None
+
+
+def _resolve_list_closed_status_name(cu_repo: ClickUpRepository, list_id: str) -> str:
+    """Inspects ClickUp list metadata to choose 'finalizado' or 'completado' accurately."""
+    details = cu_repo.get_list_details(list_id)
+    if details and isinstance(details.get("statuses"), list):
+        closed_statuses = [
+            str(s.get("status") or "").strip()
+            for s in details["statuses"]
+            if str(s.get("type") or "").lower() == "closed" and s.get("status")
+        ]
+        if closed_statuses:
+            return closed_statuses[0]
+    return "finalizado"
+
+
+def _build_stage_comment(match: ForgejoGitActivityMatch) -> Tuple[str, str]:
+    """Returns (dedup_marker, formatted_comment_text) for a 7-stage Gitflow match."""
+    pct = int(round(match.progress_ratio * 100))
+    if match.stage == "in_prod":
+        url = (
+            match.pr_url or match.branch_url or f"https://forgejo.mxmart.mx/{match.repo_full_name}"
+        )
+        marker = f"[Forgejo:in_prod:{match.repo_full_name}]"
+        return (
+            marker,
+            f"🏁 [Forgejo | {pct}%] Cambios fusionados en producción/main en {match.repo_full_name}: {url} {marker}",
+        )
+    if match.stage == "pr_open_prod":
+        url = match.release_pr_url or match.pr_url or ""
+        rel_num = match.release_pr_number or match.pr_number
+        marker = f"[Forgejo:pr_open_prod:{match.repo_full_name}:#{rel_num}]"
+        return (
+            marker,
+            f"📦 [Forgejo | {pct}%] Incluido en PR #{rel_num} hacia prod/main en {match.repo_full_name}: {url} {marker}",
+        )
+    if match.stage == "in_qa":
+        url = match.pr_url or f"https://forgejo.mxmart.mx/{match.repo_full_name}"
+        marker = f"[Forgejo:in_qa:{match.repo_full_name}]"
+        return (
+            marker,
+            f"🧪 [Forgejo | {pct}%] Commits promovidos de dev a QA en {match.repo_full_name}: {url} {marker}",
+        )
+    if match.stage == "merged_dev":
+        url = match.pr_url or ""
+        marker = f"[Forgejo:merged_dev:{match.repo_full_name}:#{match.pr_number}]"
+        return (
+            marker,
+            f"🚀 [Forgejo | {pct}%] PR #{match.pr_number} fusionado en dev en {match.repo_full_name}: {url} {marker}",
+        )
+    if match.stage == "pr_open_dev":
+        url = match.pr_url or ""
+        marker = f"[Forgejo:pr_open_dev:{match.repo_full_name}:#{match.pr_number}]"
+        return (
+            marker,
+            f"🔀 [Forgejo | {pct}% TESTING] PR #{match.pr_number} abierto hacia dev en {match.repo_full_name}: {url} {marker}",
+        )
+
+    url = match.branch_url or ""
+    marker = f"[Forgejo:branch:{match.repo_full_name}:{match.branch_name}]"
+    return (
+        marker,
+        f"🌿 [Forgejo | {pct}%] Rama '{match.branch_name}' creada en {match.repo_full_name}: {url} {marker}",
+    )
 
 
 def sync_clickup_to_forgejo_service(
@@ -320,7 +491,7 @@ def sync_clickup_to_forgejo_service(
 
             if target_repo not in issues_cache:
                 issues_cache[target_repo] = fg_repo.list_repo_issues(target_repo, state="all")
-            if _find_existing_issue_for_task(tid, tname, issues_cache[target_repo]):
+            if find_existing_issue_for_task(tid, tname, issues_cache[target_repo]):
                 already_linked += 1
                 continue
 
@@ -356,18 +527,15 @@ def sync_clickup_to_forgejo_service(
 
 def sync_forgejo_to_clickup_service(
     list_ids: List[str],
-    branch_status: str = "dev",
-    pr_open_status: str = "en revisión (qa)",
-    pr_merged_status: str = "ready to publish",
     comment_clickup: bool = True,
     config_file: Optional[str] = None,
     dry_run: bool = False,
 ) -> None:
     """
-    Inspects Forgejo Issues, Branches, and Pull Requests across configured repositories and
-    advances matching ClickUp tasks when branches or PRs are created/merged.
+    Evaluates the 7-stage Gitflow lifecycle across Forgejo Issues, Branches, PRs, and environment
+    promotion branches (dev -> QA -> prod/main) and updates ClickUp statuses & comments.
     """
-    print(f"\n--- Mode: Syncing Forgejo Branches & PRs ➡️ ClickUp ({len(list_ids)} List(s)) ---")
+    print(f"\n--- Mode: Syncing Forgejo 7-Stage Gitflow ➡️ ClickUp ({len(list_ids)} List(s)) ---")
     fg_repo = ForgejoRepository()
     cu_repo = ClickUpRepository()
     cfg_map = get_config_mappings(config_file)
@@ -380,6 +548,18 @@ def sync_forgejo_to_clickup_service(
         return
 
     repo_git_cache: Dict[str, Dict[str, Any]] = {}
+    ancestry_memo: Dict[Tuple[str, str, str], bool] = {}
+
+    def make_ancestry_checker(repo_full_name: str):
+        def _checker(target_ref: str, commit_sha: str) -> bool:
+            key = (repo_full_name, target_ref, commit_sha)
+            if key not in ancestry_memo:
+                ancestry_memo[key] = fg_repo.is_commit_in_ref(
+                    repo_full_name, target_ref, commit_sha
+                )
+            return ancestry_memo[key]
+
+        return _checker
 
     for list_id in list_ids:
         list_cfg = cfg_map.get(list_id, {})
@@ -388,8 +568,10 @@ def sync_forgejo_to_clickup_service(
             print(f"⚠️ List '{list_id}' has no 'forgejo_repos' configured. Skipping.")
             continue
 
+        closed_status_name = _resolve_list_closed_status_name(cu_repo, list_id)
         print(
-            f"\n📌 Checking Forgejo activity for List '{list_cfg.get('list_name') or list_id}' ({list_id})..."
+            f"\n📌 Checking 7-stage Forgejo pipeline for List '{list_cfg.get('list_name') or list_id}' "
+            f"({list_id}) [100% status: '{closed_status_name}']..."
         )
 
         for rname in repos:
@@ -423,14 +605,13 @@ def sync_forgejo_to_clickup_service(
                 if r not in candidate_repos:
                     candidate_repos.append(r)
 
-            best_match = None
-            stage_rank = {"branch": 1, "pr_open": 2, "pr_merged": 3}
+            best_match: Optional[ForgejoGitActivityMatch] = None
 
             for rname in candidate_repos:
                 if not rname or rname not in repo_git_cache:
                     continue
                 cache = repo_git_cache[rname]
-                matched_issue = _find_existing_issue_for_task(tid, tname, cache["issues"])
+                matched_issue = find_existing_issue_for_task(tid, tname, cache["issues"])
                 activity = match_repo_git_activity(
                     repo_full_name=rname,
                     repo_html_url=cache["html_url"],
@@ -439,12 +620,11 @@ def sync_forgejo_to_clickup_service(
                     matched_issue=matched_issue,
                     branches=cache["branches"],
                     pulls=cache["pulls"],
-                    branch_status=branch_status,
-                    pr_open_status=pr_open_status,
-                    pr_merged_status=pr_merged_status,
+                    is_commit_in_ref_fn=make_ancestry_checker(rname),
+                    closed_status_name=closed_status_name,
                 )
                 if activity and (
-                    best_match is None or stage_rank[activity.stage] > stage_rank[best_match.stage]
+                    best_match is None or STAGE_RANK[activity.stage] > STAGE_RANK[best_match.stage]
                 ):
                     best_match = activity
 
@@ -455,53 +635,45 @@ def sync_forgejo_to_clickup_service(
             needs_status_advance = should_advance_clickup_status(
                 curr_status, best_match.target_status
             )
+            pct = int(round(best_match.progress_ratio * 100))
+            detail_label = (
+                f"{best_match.stage} ({pct}%) | PR #{best_match.pr_number}"
+                if best_match.pr_number
+                else f"{best_match.stage} ({pct}%) | Branch '{best_match.branch_name}'"
+            )
 
             if not needs_status_advance:
                 continue
 
-            detail_label = (
-                f"PR #{best_match.pr_number} ({best_match.stage})"
-                if best_match.pr_number
-                else f"Branch '{best_match.branch_name}'"
-            )
-
             if dry_run:
                 print(
-                    f"   🧪 [DRY RUN] Task '{tname[:50]}' ({tid}): "
-                    f"'{curr_status}' ➡️ '{best_match.target_status}' via {best_match.repo_full_name} [{detail_label}]"
+                    f"   🧪 [DRY RUN] Task '{tname[:48]}' ({tid}): "
+                    f"'{curr_status}' ➡️ '{best_match.target_status}' [{detail_label}] via {best_match.repo_full_name}"
                 )
                 updated_count += 1
                 continue
 
-            if cu_repo.update_task_status(tid, best_match.target_status):
+            status_ok = cu_repo.update_task_status(tid, best_match.target_status)
+            if status_ok:
                 updated_count += 1
                 print(
-                    f"   ✅ Updated ClickUp '{tname[:50]}' ({tid}): "
+                    f"   ✅ Updated ClickUp '{tname[:48]}' ({tid}): "
                     f"'{curr_status}' ➡️ '{best_match.target_status}' [{detail_label}]"
                 )
-                if comment_clickup:
-                    existing_comments = cu_repo.get_task_comments(tid)
-                    existing_texts = "\n".join(
-                        str(c.get("comment_text") or "") for c in existing_comments
-                    )
-                    target_url = best_match.pr_url or best_match.branch_url or ""
-                    if target_url and target_url not in existing_texts:
-                        if best_match.stage == "pr_merged":
-                            msg = (
-                                f"🚀 [Forgejo] PR #{best_match.pr_number} fusionado en "
-                                f"{best_match.repo_full_name}: {target_url}"
-                            )
-                        elif best_match.stage == "pr_open":
-                            msg = (
-                                f"🔀 [Forgejo] PR #{best_match.pr_number} abierto en "
-                                f"{best_match.repo_full_name}: {target_url}"
-                            )
-                        else:
-                            msg = (
-                                f"🌿 [Forgejo] Rama '{best_match.branch_name}' detectada en "
-                                f"{best_match.repo_full_name}: {target_url}"
-                            )
-                        cu_repo.add_task_comment(tid, msg)
+
+            if status_ok and comment_clickup:
+                marker, msg = _build_stage_comment(best_match)
+                existing_comments = cu_repo.get_task_comments(tid)
+                existing_texts = "\n".join(
+                    str(c.get("comment_text") or "") for c in existing_comments
+                )
+                target_url = (
+                    best_match.release_pr_url or best_match.pr_url or best_match.branch_url or ""
+                )
+                if marker not in existing_texts and (
+                    not target_url or target_url not in existing_texts
+                ):
+                    cu_repo.add_task_comment(tid, msg)
 
         print(
             f"📊 Summary for List {list_id}: "
