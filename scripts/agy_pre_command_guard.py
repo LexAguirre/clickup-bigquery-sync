@@ -21,6 +21,7 @@ MUTATING_SUBCOMMANDS = (
     "sync-dataframe",
     "sync-datastore",
     "create-tasks-from-excel",
+    "create-extra-tasks",
     "update-tasks-from-excel",
     "create-list",
     "upload-gcs",

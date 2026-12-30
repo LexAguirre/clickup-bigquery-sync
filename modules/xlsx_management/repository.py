@@ -5,7 +5,7 @@ Microsoft Graph API Repository for OneDrive search and Excel Online workbook man
 import io
 import time
 import warnings
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 from urllib.parse import quote
 
 import msal
@@ -21,7 +21,10 @@ from modules.config import (
 )
 from modules.constants import DEFAULT_EXCEL_SHEET
 from modules.error_messages import ERR_MISSING_MS_DRIVE_OR_EMAIL, ERR_MISSING_MS_GRAPH_CREDS
-from modules.xlsx_management.utils import col_index_to_letter
+from modules.xlsx_management.utils import (
+    col_index_to_letter,
+    extract_sheet_dataframe_and_row_offset,
+)
 
 
 class MSGraphRepository:
@@ -211,6 +214,51 @@ class MSGraphRepository:
         raise RuntimeError(
             f"Error downloading OneDrive file [{response.status_code}]: {response.text}"
         )
+
+    def download_workbook_sheets_with_offsets(
+        self,
+        sheet_names: Iterable[str],
+        drive_item_id: Optional[str] = None,
+        user_email: Optional[str] = None,
+    ) -> Dict[str, Tuple[pd.DataFrame, int, str]]:
+        """
+        Downloads the workbook once and parses multiple worksheets, returning a map:
+        `requested_name -> (dataframe, excel_row_offset, actual_sheet_name)`.
+        """
+        item_id = drive_item_id or self.drive_item_id
+        email = user_email or self.user_email
+        if not item_id or not email:
+            raise ValueError(ERR_MISSING_MS_DRIVE_OR_EMAIL)
+
+        download_url = (
+            f"https://graph.microsoft.com/v1.0/users/{email}/drive/items/{item_id}/content"
+        )
+        response = self._request_with_retry("GET", download_url, include_session=False)
+        if response.status_code != 200:
+            raise RuntimeError(
+                f"Error downloading OneDrive file [{response.status_code}]: {response.text}"
+            )
+
+        results: Dict[str, Tuple[pd.DataFrame, int, str]] = {}
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                message="Data Validation extension is not supported",
+                category=UserWarning,
+            )
+            xl = pd.ExcelFile(io.BytesIO(response.content))
+            available_by_lower = {str(s).strip().lower(): str(s) for s in xl.sheet_names}
+
+            for req_name in sheet_names:
+                key_lower = str(req_name).strip().lower()
+                actual_name = available_by_lower.get(key_lower)
+                if not actual_name:
+                    continue
+                raw_df = pd.read_excel(xl, sheet_name=actual_name, header=None)
+                clean_df, row_offset = extract_sheet_dataframe_and_row_offset(raw_df)
+                results[req_name] = (clean_df, row_offset, actual_name)
+
+        return results
 
     def update_excel_cell(
         self,
