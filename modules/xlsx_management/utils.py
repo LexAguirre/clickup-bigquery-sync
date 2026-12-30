@@ -2,11 +2,13 @@
 Helpers for Excel column indexing, hour/millisecond conversions, and DataFrame row parsing.
 """
 
-from typing import Any, List, Optional
+import re
+from typing import Any, List, Optional, Tuple
 
 import pandas as pd
 
 from modules.clickup.repository import ClickUpRepository
+from modules.regex_constants import NUMERIC_DEPENDENCY_IDS_PATTERN
 
 
 def col_index_to_letter(col_idx: int) -> str:
@@ -117,3 +119,89 @@ def parse_priority_val(row: pd.Series) -> Optional[int]:
     except (ValueError, TypeError):
         pass
     return None
+
+
+def normalize_excel_id_str(val: Any) -> str:
+    """
+    Normalizes an Excel ID cell value into a clean string ('92.0' -> '92'),
+    preventing float64 formatting mismatches when columns contain NaNs.
+    """
+    if val is None or pd.isna(val):
+        return ""
+    if isinstance(val, bool):
+        return ""
+    if isinstance(val, int):
+        return str(val) if val > 0 else ""
+    if isinstance(val, float):
+        if val.is_integer() and int(val) > 0:
+            return str(int(val))
+        return ""
+    raw = str(val).strip().lstrip("'")
+    if not raw or raw.lower() in {"nan", "none", "null", "-"}:
+        return ""
+    if re.fullmatch(r"\d+\.0+", raw):
+        raw = raw.split(".", 1)[0]
+    return raw
+
+
+def parse_dependency_ids_from_cell(val: Any) -> List[str]:
+    """
+    Extracts positive integer task IDs from DEPENDENCIAS or TAREA_DEPENDENCIA cells,
+    safely handling pandas float64 values like 92.0 without splitting into ['92', '0'].
+    """
+    if val is None or pd.isna(val) or isinstance(val, bool):
+        return []
+    if isinstance(val, int):
+        return [str(val)] if val > 0 else []
+    if isinstance(val, float):
+        return [str(int(val))] if val.is_integer() and int(val) > 0 else []
+
+    cleaned = str(val).strip().lstrip("'")
+    if not cleaned or cleaned.lower() in {"nan", "none", "null", "-"}:
+        return []
+    cleaned = re.sub(r"\b(\d+)\.0+\b", r"\1", cleaned)
+    result: List[str] = []
+    for token in NUMERIC_DEPENDENCY_IDS_PATTERN.findall(cleaned):
+        if int(token) > 0 and token not in result:
+            result.append(token)
+    return result
+
+
+def extract_sheet_dataframe_and_row_offset(raw_df: pd.DataFrame) -> Tuple[pd.DataFrame, int]:
+    """
+    Detects the header row (Row 1 -> header_idx=0 -> offset=2, or Row 2 -> header_idx=1 -> offset=3)
+    from a headerless worksheet DataFrame and returns `(clean_df, excel_row_offset)` so that
+    `excel_row_num = df_idx + excel_row_offset` always matches 1-based Excel Online coordinates.
+    """
+    if raw_df.empty:
+        return pd.DataFrame(), 3
+
+    header_markers = {
+        "CLICKUP ID",
+        "TITULO ACTIVIDAD",
+        "TÍTULO ACTIVIDAD",
+        "DESCRIPCIÓN ACTIVIDAD",
+        "DESCRIPCION ACTIVIDAD",
+        "TAREA_DEPENDENCIA",
+    }
+    detected_idx = 1 if len(raw_df) > 1 else 0
+    scan_limit = min(5, len(raw_df))
+
+    for r_idx in range(scan_limit):
+        row_cells = {
+            str(x).strip().upper()
+            for x in raw_df.iloc[r_idx].tolist()
+            if pd.notna(x) and str(x).strip()
+        }
+        if "ID" in row_cells and (row_cells & header_markers):
+            detected_idx = r_idx
+            break
+
+    headers = [
+        str(col).strip() if pd.notna(col) and str(col).strip() != "" else f"UNNAMED_{i}"
+        for i, col in enumerate(raw_df.iloc[detected_idx].tolist())
+    ]
+    body_df = raw_df.iloc[detected_idx + 1 :].copy()
+    body_df.columns = headers
+    body_df = body_df.reset_index(drop=True)
+    return body_df, detected_idx + 2

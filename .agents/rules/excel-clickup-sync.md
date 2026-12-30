@@ -5,10 +5,10 @@ description: "Apply whenever reading, writing, or debugging Excel Online (MS Gra
 
 # Excel Online <-> ClickUp Sync Invariants
 
-1. **Row Indexing (`idx + 3`):**
-   - `MSGraphRepository.download_excel_dataframe()` calls `pd.read_excel(..., header=1)` because Excel Row 1 is a banner and Row 2 holds column headers.
-   - DataFrame row `idx = 0` corresponds to **Excel Row 3**. Always compute `excel_row_num = idx + 3` before calling `ms_repo.update_excel_cell(...)`.
-   - Column letters are 1-based via `col_index_to_letter(col_i)` (`1 -> A`, `27 -> AA`). Resolve header positions dynamically (`str(col).strip().upper()`) rather than hardcoding column letters, except fallback `"AF"` when creating a missing `CLICKUP ID` column.
+1. **Row Indexing (`idx + 3` on `Tareas`, Dynamic `row_offset` on `Secundarias`/`Tickets`):**
+   - `MSGraphRepository.download_excel_dataframe()` reads `Tareas` with `header=1` (Excel Row 2 headers), so `idx = 0` maps to **Excel Row 3** (`idx + 3`).
+   - Secondary sheets (`Secundarias`, `Tickets`) may place headers on Row 1 (`offset = 2`) or Row 2 (`offset = 3`); always read them via `download_workbook_sheets_with_offsets()` (`extract_sheet_dataframe_and_row_offset`) and use `parse_dependency_ids_from_cell()` so pandas `float64` IDs (`92.0`) never split into `['92', '0']`.
+   - Column letters are 1-based via `col_index_to_letter(col_i)` (`1 -> A`, `27 -> AA`). Resolve header positions dynamically (`str(col).strip().upper()`) rather than hardcoding column letters, except fallback `"AF"` when creating a missing `CLICKUP ID` column in `Tareas`.
 
 2. **Date Conversion & Weekend Warnings (`12:00:00 UTC`):**
    - Outbound dates (`INICIO ACT`, `FIN ACT`) MUST convert via `excel_date_to_clickup_ms()`, which anchors timestamps at **12:00:00 UTC** and sets `start_date_time: False` / `due_date_time: False` on ClickUp `PUT /task/{id}`. Never send midnight (`00:00:00`) timestamps—in `UTC-6` ClickUp renders them on the previous calendar day.

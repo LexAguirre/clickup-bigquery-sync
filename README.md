@@ -93,6 +93,7 @@ Below is the summary of all available CLI subcommands in `main.py`:
 | `sync-clickup-to-excel` | Reads ClickUp tasks and updates status, assignees, time estimates, tags, and progress (`% AVANCE`) in Excel. |
 | `remove-excel-tasks` | Removes tasks by Column A `ID` from Excel Online without breaking formulas, bridges transitive dependencies (`'-`, `'1`, `'13 15 16`), and renumbers remaining IDs sequentially. |
 | `create-tasks-from-excel` | Generates new user stories in ClickUp via Gemini AI from unlinked Excel rows, links dependencies, and records `CLICKUP ID`. |
+| `create-extra-tasks` | Generates user stories from `Secundarias` and `Tickets` sheets, creates ClickUp tasks + Forgejo Issues, and links `TAREA_DEPENDENCIA` against `Tareas`. |
 | `update-tasks-from-excel` | Updates existing ClickUp task descriptions for rows marked with `NEEDS UPDATE` = `TRUE`. |
 | `upload-gcs` | Uploads local files with sanitized names to Google Cloud Storage (`pm_clickup_data`). |
 | `clean-gcs-bucket` | Deletes objects stored in the specified Google Cloud Storage bucket. |
@@ -217,6 +218,18 @@ Generates enriched tickets in ClickUp from unlinked Excel rows using instruction
 python main.py create-tasks-from-excel --list-id 95864895645 --limit 3
 ```
 
+#### 8b. Create Secondary & Ticket Stories (`create-extra-tasks`)
+Processes the **`Secundarias`** and **`Tickets`** worksheets (auto-detecting Row 1 vs Row 2 headers and skipping blank template rows), generates stories with Gemini AI using `TITULO ACTIVIDAD` / `PROMPT` / GCS media, creates the task in ClickUp, links `TAREA_DEPENDENCIA` (`depends_on`) to the corresponding `ID` in the `Tareas` sheet, writes `CLICKUP ID` back to the sheet, and creates the routed Forgejo Issue:
+```bash
+# Preview pending rows across Secundarias & Tickets, TAREA_DEPENDENCIA links, and Forgejo routing
+python main.py create-extra-tasks --list-id 1600210000001089 --dry-run
+
+# Create up to 5 tasks across both sheets (or filter to a single sheet via --sheets)
+python main.py create-extra-tasks --limit 5
+python main.py create-extra-tasks --sheets Secundarias --limit 5
+python main.py create-extra-tasks --sheets Tickets --limit 5
+```
+
 #### 9. Update User Stories with Gemini AI (`update-tasks-from-excel`)
 Filters rows where `NEEDS UPDATE` = `TRUE`, retrieves the current ClickUp task description, applies updates requested in `UPDATE PROMPT` and GCS media attachments using `instructions/update_task_instruction.txt`, updates both ClickUp and its linked Forgejo Issue, and unchecks the cell in Excel:
 ```bash
@@ -273,7 +286,7 @@ clickup-bigquery-sync/
 │   └── update_task_instruction.txt     # System prompt for ticket update and refinement
 ├── modules/
 │   ├── ai_models/                      # Gemini GenAI SDK integration & story generation/updates
-│   │   ├── commands.py                 # CLI: create-tasks-from-excel, update-tasks-from-excel
+│   │   ├── commands.py                 # CLI: create-tasks-from-excel, create-extra-tasks, update-tasks-from-excel
 │   │   ├── repository.py               # Stateful GenAI chat client, media parts, usage tracking
 │   │   └── service.py                  # Excel -> Gemini -> ClickUp orchestration & dependencies
 │   ├── bigquery_sync/                  # Google BigQuery ETL & table synchronization

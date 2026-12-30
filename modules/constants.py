@@ -87,3 +87,4 @@ GEMINI_MODEL_PRICING: Dict[str, Dict[str, float]] = {
 DEFAULT_GCS_BUCKET: str = "pm_clickup_data"
 DEFAULT_USAGE_LOGS_TABLE: str = "gemini_process_usage_logs"
 DEFAULT_EXCEL_SHEET: str = "Tareas"
+EXTRA_TASK_SHEETS: tuple[str, ...] = ("Secundarias", "Tickets")

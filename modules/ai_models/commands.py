@@ -5,10 +5,11 @@ CLI command definitions and handlers for Gemini AI task creation and updates.
 import argparse
 
 from modules.ai_models.service import (
+    create_extra_tasks_from_excel_service,
     create_tasks_from_excel_service,
     update_tasks_from_excel_service,
 )
-from modules.constants import DEFAULT_EXCEL_SHEET
+from modules.constants import DEFAULT_EXCEL_SHEET, EXTRA_TASK_SHEETS
 
 
 def _handle_create_tasks(args: argparse.Namespace) -> None:
@@ -36,6 +37,28 @@ def _handle_update_tasks(args: argparse.Namespace) -> None:
         model_name=args.model,
         config_file=args.config_file,
         sync_forgejo_issues=not args.no_forgejo,
+    )
+
+
+def _handle_create_extra_tasks(args: argparse.Namespace) -> None:
+    selected_sheets = (
+        [s.strip() for s in args.sheets.split(",") if s.strip()]
+        if args.sheets
+        else list(EXTRA_TASK_SHEETS)
+    )
+    create_extra_tasks_from_excel_service(
+        list_id=args.list_id,
+        sheets=selected_sheets,
+        execution_limit=args.limit,
+        drive_item_id=args.drive_item_id,
+        user_email=args.user_email,
+        base_sheet_name=args.base_sheet,
+        instruction_path=args.instruction_file,
+        model_name=args.model,
+        config_file=args.config_file,
+        no_ai=args.no_ai,
+        create_forgejo_issues=not args.no_forgejo,
+        dry_run=args.dry_run,
     )
 
 
@@ -121,3 +144,58 @@ def register_commands(subparsers: argparse._SubParsersAction) -> None:
         help="Skip automatic update of the corresponding Forgejo Issue",
     )
     u_parser.set_defaults(handler=_handle_update_tasks)
+
+    e_parser = subparsers.add_parser(
+        "create-extra-tasks",
+        help="Generates stories from 'Secundarias' and 'Tickets' sheets, creates ClickUp tasks + Tareas dependencies and Forgejo Issues",
+    )
+    e_parser.add_argument(
+        "--list-id",
+        type=str,
+        help="Target ClickUp List ID (default: active items in list_config.json)",
+    )
+    e_parser.add_argument(
+        "--sheets",
+        type=str,
+        default=",".join(EXTRA_TASK_SHEETS),
+        help="Comma-separated sheet names to process (default: 'Secundarias,Tickets')",
+    )
+    e_parser.add_argument(
+        "--base-sheet",
+        type=str,
+        default=DEFAULT_EXCEL_SHEET,
+        help="Reference worksheet name for TAREA_DEPENDENCIA lookups (default: Tareas)",
+    )
+    e_parser.add_argument(
+        "--limit",
+        type=int,
+        default=10,
+        help="Max number of tasks to create per list across selected sheets (default: 10)",
+    )
+    e_parser.add_argument("--drive-item-id", type=str, help="OneDrive item ID of the Excel file")
+    e_parser.add_argument(
+        "--user-email", type=str, help="Microsoft 365 User Email owning the OneDrive file"
+    )
+    e_parser.add_argument(
+        "--instruction-file", type=str, help="Custom path to system_instruction.txt file"
+    )
+    e_parser.add_argument(
+        "--model", type=str, help="Gemini model name (e.g. gemini-3.5-flash-lite)"
+    )
+    e_parser.add_argument("--config-file", type=str, help="Path to list_config.json mapping file")
+    e_parser.add_argument(
+        "--no-ai",
+        action="store_true",
+        help="Bypass Gemini AI generation and use raw title/prompt text for fast testing",
+    )
+    e_parser.add_argument(
+        "--no-forgejo",
+        action="store_true",
+        help="Skip automatic Forgejo Issue creation alongside ClickUp task creation",
+    )
+    e_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview pending rows, TAREA_DEPENDENCIA links, and Forgejo routing without creating tasks",
+    )
+    e_parser.set_defaults(handler=_handle_create_extra_tasks)

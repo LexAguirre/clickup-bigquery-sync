@@ -5,7 +5,10 @@ BigQuery table naming, Gemini pricing, and CLI registration).
 
 from datetime import datetime, timedelta, timezone
 
+import pandas as pd
+
 import main
+from modules.ai_models.service import create_extra_tasks_from_excel_service
 from modules.clickup.repository import ClickUpRepository
 from modules.config import get_gemini_model_pricing
 from modules.usage_logs.service import (
@@ -25,6 +28,9 @@ from modules.xlsx_management.utils import (
     clickup_ms_to_excel_hours,
     col_index_to_letter,
     excel_hours_to_clickup_ms,
+    extract_sheet_dataframe_and_row_offset,
+    normalize_excel_id_str,
+    parse_dependency_ids_from_cell,
 )
 from scripts.agy_pre_command_guard import evaluate_command
 from scripts.check_architecture import main as run_architecture_check
@@ -191,6 +197,7 @@ def test_cli_registers_core_subcommands() -> None:
         "sync-dataframe",
         "crud-usage-logs",
         "usage-stats",
+        "create-extra-tasks",
     }
     subparsers_actions = [
         action for action in parser._actions if hasattr(action, "_name_parser_map")
@@ -221,6 +228,11 @@ def test_pre_command_guard_decisions() -> None:
     )
     assert (
         evaluate_command(".venv/bin/python main.py crud-usage-logs --action read")["decision"]
+        == "allow"
+    )
+    assert evaluate_command(".venv/bin/python main.py create-extra-tasks")["decision"] == "ask"
+    assert (
+        evaluate_command(".venv/bin/python main.py create-extra-tasks --dry-run")["decision"]
         == "allow"
     )
 
@@ -279,3 +291,212 @@ def test_fetch_list_and_missing_tasks_recovers_moved_sprint_tasks(monkeypatch) -
     )
     assert set(resolved.keys()) == {"in_list", "moved_sprint"}
     assert resolved["moved_sprint"]["status"]["status"] == "finalizado"
+
+
+def test_dynamic_header_offset_and_float_dependency_id_parsing() -> None:
+    """
+    Secundarias/Tickets may place headers on Row 1 (offset=2) or Row 2 (offset=3),
+    and pandas float64 IDs like 92.0 must never split into ['92', '0'].
+    """
+    raw_row1 = pd.DataFrame(
+        [
+            ["ID", "TITULO ACTIVIDAD", "TAREA_DEPENDENCIA", "CLICKUP ID"],
+            [1, "Endpoint comment-labels", 92.0, None],
+            [2, None, None, None],
+        ]
+    )
+    df1, offset1 = extract_sheet_dataframe_and_row_offset(raw_row1)
+    assert offset1 == 2
+    assert list(df1.columns) == ["ID", "TITULO ACTIVIDAD", "TAREA_DEPENDENCIA", "CLICKUP ID"]
+    assert len(df1) == 2
+
+    raw_row2 = pd.DataFrame(
+        [
+            ["banner", None, None, None],
+            ["ID", "DESCRIPCIÓN ACTIVIDAD", "TAREA_DEPENDENCIA", "CLICKUP ID"],
+            [1, "Nuevo flujo", "13 15", None],
+        ]
+    )
+    df2, offset2 = extract_sheet_dataframe_and_row_offset(raw_row2)
+    assert offset2 == 3
+    assert len(df2) == 1
+
+    assert normalize_excel_id_str(92.0) == "92"
+    assert normalize_excel_id_str("'92") == "92"
+    assert normalize_excel_id_str("-") == ""
+    assert parse_dependency_ids_from_cell(92.0) == ["92"]
+    assert parse_dependency_ids_from_cell("'13 15 16") == ["13", "15", "16"]
+    assert parse_dependency_ids_from_cell("-") == []
+
+
+def test_create_extra_tasks_links_tareas_dependency_and_forgejo_issue(monkeypatch) -> None:
+    created_cu_tasks = []
+    linked_deps = []
+    written_cells = []
+    created_fg_issues = []
+
+    df_tareas = pd.DataFrame(
+        [
+            {
+                "ID": 92.0,
+                "CLICKUP ID": "cu_parent_92",
+                "CLICKUP TITLE ID": "MXC-CAT-001",
+                "DESCRIPCIÓN ACTIVIDAD": "Catálogo base",
+            }
+        ]
+    )
+    df_secundarias = pd.DataFrame(
+        [
+            {
+                "ID": 1,
+                "TITULO ACTIVIDAD": "Endpoint comment-labels",
+                "ÁREA": "Backend",
+                "EMPRESA": "MXMART",
+                "TAREA_DEPENDENCIA": 92.0,
+                "HORAS": 2.5,
+                "PROMPT": "Agregar comment-labels",
+                "ESTATUS": "PENDIENTE",
+                "CLICKUP ID": None,
+                "CLICKUP TITLE ID": "MXC-SEC-001",
+                "TAGS": "backend",
+                "CORREO RESPONSABLE": "rafael.ochoa@mxmart.mx",
+            },
+            {
+                "ID": 2,
+                "TITULO ACTIVIDAD": None,  # Blank template row -> must be skipped!
+                "ÁREA": "Análisis y diseño",
+                "EMPRESA": "MXMART",
+                "TAREA_DEPENDENCIA": None,
+                "HORAS": 0,
+                "PROMPT": None,
+                "ESTATUS": "PENDIENTE",
+                "CLICKUP ID": None,
+                "CLICKUP TITLE ID": None,
+                "TAGS": "Análisis y diseño",
+                "CORREO RESPONSABLE": "oscar.bass@mxmart.mx",
+            },
+        ]
+    )
+    df_tickets = pd.DataFrame(
+        [
+            {
+                "ID": 1,
+                "TITULO ACTIVIDAD": "Ajuste visual de wireframe",
+                "ÁREA": "Análisis y diseño",
+                "EMPRESA": "MXMART",
+                "TAREA_DEPENDENCIA": None,
+                "HORAS": 1.0,
+                "PROMPT": "Corregir espaciado",
+                "ESTATUS": "TICKETS",
+                "CLICKUP ID": None,
+                "CLICKUP TITLE ID": "MXC-TCK-001",
+                "TAGS": "Análisis y diseño",
+                "CORREO RESPONSABLE": "oscar.bass@mxmart.mx",
+            }
+        ]
+    )
+
+    class FakeMSRepo:
+        def __init__(self, **_kw):
+            pass
+
+        def download_workbook_sheets_with_offsets(self, _names):
+            return {
+                "Tareas": (df_tareas, 3, "Tareas"),
+                "Secundarias": (df_secundarias, 2, "Secundarias"),
+                "Tickets": (df_tickets, 3, "Tickets"),
+            }
+
+        def update_excel_cell(self, row_index, col_letter, value, sheet_name="Tareas"):
+            written_cells.append((sheet_name, f"{col_letter}{row_index}", value))
+            return True
+
+    class FakeResp:
+        status_code = 200
+
+        def __init__(self, tid):
+            self._tid = tid
+
+        def json(self):
+            return {
+                "id": self._tid,
+                "assignees": [{"username": "Rafael Ochoa", "email": "rafael.ochoa@mxmart.mx"}],
+            }
+
+    class FakeCURepo:
+        def get_clickup_userid_by_email(self, email):
+            return 101 if "rafael" in email else 102
+
+        def create_task(self, list_id, payload):
+            new_id = f"cu_new_{len(created_cu_tasks) + 1}"
+            created_cu_tasks.append((list_id, payload))
+            return FakeResp(new_id)
+
+        def create_dependency(self, blocked_task_id, blocking_task_id):
+            linked_deps.append((blocked_task_id, blocking_task_id))
+            return True
+
+        def add_task_comment(self, *_a, **_kw):
+            return True
+
+    class FakeFGRepo:
+        def list_repo_issues(self, *_a, **_kw):
+            return []
+
+        def list_repo_collaborators(self, *_a, **_kw):
+            return [{"login": "rafael.ochoa", "email": "rafael.ochoa@mxmart.mx"}]
+
+        def list_all_users_email_map(self):
+            return {"rafael.ochoa@mxmart.mx": "rafael.ochoa"}
+
+        def create_issue(self, full_name, title, body, assignees=None, due_date_iso=None):
+            created_fg_issues.append((full_name, title, assignees))
+            return {"number": 77, "html_url": f"https://forgejo.mxmart.mx/{full_name}/issues/77"}
+
+    monkeypatch.setattr(
+        "modules.ai_models.service.load_list_mappings",
+        lambda *_a, **_kw: [
+            {
+                "list_id": "1600210000001089",
+                "list_name": "mxConnect_CRM",
+                "drive_item_id": "DRV_1",
+                "user_email": "cecilia.lopez@mxmart.mx",
+                "sheet_name": "Tareas",
+                "is_active": True,
+                "forgejo_repos": ["Mxmart/mxconnect-backend", "Mxmart/mxconnect-frontend"],
+                "forgejo_area_map": {
+                    "backend": "Mxmart/mxconnect-backend",
+                    "frontend": "Mxmart/mxconnect-frontend",
+                },
+            }
+        ],
+    )
+    monkeypatch.setattr("modules.ai_models.service.MSGraphRepository", FakeMSRepo)
+    monkeypatch.setattr("modules.ai_models.service.ClickUpRepository", FakeCURepo)
+    monkeypatch.setattr("modules.ai_models.service.ForgejoRepository", FakeFGRepo)
+
+    create_extra_tasks_from_excel_service(
+        list_id="1600210000001089",
+        no_ai=True,
+        execution_limit=10,
+    )
+
+    # Only the 2 populated rows (1 in Secundarias, 1 in Tickets) are created; blank template row skipped
+    assert len(created_cu_tasks) == 2
+    assert created_cu_tasks[0][1]["name"] == "MXC-SEC-001 - Endpoint comment-labels"
+    assert created_cu_tasks[0][1]["status"] == "pendiente"
+    assert created_cu_tasks[0][1]["time_estimate"] == 150 * 60 * 1000
+    assert created_cu_tasks[1][1]["name"] == "MXC-TCK-001 - Ajuste visual de wireframe"
+    assert created_cu_tasks[1][1]["status"] == "tickets"
+
+    # Secundarias had offset=2 (Row 2) and Tickets had offset=3 (Row 3); CLICKUP ID is col 9 ('I')
+    assert written_cells == [
+        ("Secundarias", "I2", "cu_new_1"),
+        ("Tickets", "I3", "cu_new_2"),
+    ]
+    # TAREA_DEPENDENCIA=92.0 linked cu_new_1 blocked by cu_parent_92 from 'Tareas'
+    assert linked_deps == [("cu_new_1", "cu_parent_92")]
+    # Forgejo issue created ONLY for Backend row (Design row in Tickets skipped)
+    assert created_fg_issues == [
+        ("Mxmart/mxconnect-backend", "MXC-SEC-001 - Endpoint comment-labels", ["rafael.ochoa"])
+    ]
